@@ -13,6 +13,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 import httpx
+import phonenumbers
 import psycopg
 from google import genai
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -64,9 +65,10 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "book_appointment",
-        "Book a confirmed appointment using Sri Lanka time (+05:30).",
+        "Book only after confirming the customer's name spelling, phone number, date and time. Use Sri Lanka time (+05:30).",
         {
             "customer_name": {"type": "string"},
+            "customer_phone": {"type": "string", "description": "Phone number provided and confirmed by the customer; include country code for non-Sri Lankan numbers."},
             "service": {"type": "string"},
             "appointment_at": {
                 "type": "string",
@@ -75,7 +77,7 @@ VOICE_TOOLS = [
             "duration_minutes": {"type": "integer", "default": 30},
             "notes": {"type": "string"},
         },
-        ["customer_name", "service", "appointment_at"],
+        ["customer_name", "customer_phone", "service", "appointment_at"],
     ),
     FunctionSchema(
         "create_order",
@@ -510,6 +512,16 @@ class DatabaseTools:
             if name == "book_appointment":
                 name_value = str(arguments.get("customer_name", "")).strip()[:150]
                 service = str(arguments.get("service", "")).strip()[:200]
+                phone = str(arguments.get("customer_phone", "")).strip()
+                try:
+                    if not re.fullmatch(r"\+?[0-9 ()-]{7,25}", phone):
+                        raise ValueError
+                    number = phonenumbers.parse(phone, "LK")
+                    if number.extension or not phonenumbers.is_valid_number(number):
+                        raise ValueError
+                    phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+                except (phonenumbers.NumberParseException, ValueError):
+                    return {"ok": False, "error": "The phone number is invalid. Ask the customer to repeat and confirm it, including the country code if outside Sri Lanka."}
                 when = datetime.fromisoformat(
                     str(arguments.get("appointment_at", ""))[:50]
                 )
@@ -531,12 +543,12 @@ class DatabaseTools:
                        (customer_id,agent_id,call_id,customer_phone,customer_name,service,appointment_at,duration_minutes,notes)
                        values(%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        on conflict(agent_id,appointment_at) where status='booked' do nothing
-                       returning id,customer_name,service,appointment_at,duration_minutes,status""",
+                       returning id,customer_name,customer_phone,service,appointment_at,duration_minutes,status""",
                     (
                         customer_id,
                         agent_id,
                         context.call_id,
-                        context.caller_phone,
+                        phone,
                         name_value,
                         service,
                         when,

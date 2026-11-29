@@ -17,5 +17,6 @@ dependencies = [
     "pipecat-ai[google,webrtc]==1.14.0",
     "aiohttp>=3.11",
     "ruff>=0.17.2",
+    "phonenumbers==9.0.44",
 ]
 
