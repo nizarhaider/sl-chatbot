@@ -69,6 +69,8 @@ VOICE_TOOLS = [
         {
             "customer_name": {"type": "string"},
             "customer_phone": {"type": "string", "description": "Phone number provided and confirmed by the customer; include country code for non-Sri Lankan numbers."},
+            "name_confirmed": {"type": "boolean", "description": "True only after the customer confirms the spelling."},
+            "phone_confirmed": {"type": "boolean", "description": "True only after the customer confirms the number read back digit by digit."},
             "service": {"type": "string"},
             "appointment_at": {
                 "type": "string",
@@ -77,7 +79,7 @@ VOICE_TOOLS = [
             "duration_minutes": {"type": "integer", "default": 30},
             "notes": {"type": "string"},
         },
-        ["customer_name", "customer_phone", "service", "appointment_at"],
+        ["customer_name", "customer_phone", "name_confirmed", "phone_confirmed", "service", "appointment_at"],
     ),
     FunctionSchema(
         "create_order",
@@ -513,6 +515,8 @@ class DatabaseTools:
                 name_value = str(arguments.get("customer_name", "")).strip()[:150]
                 service = str(arguments.get("service", "")).strip()[:200]
                 phone = str(arguments.get("customer_phone", "")).strip()
+                if arguments.get("name_confirmed") is not True or arguments.get("phone_confirmed") is not True:
+                    return {"ok": False, "error": "Confirm the spelling of the name and read the phone number back to the customer before booking."}
                 try:
                     if not re.fullmatch(r"\+?[0-9 ()-]{7,25}", phone):
                         raise ValueError
