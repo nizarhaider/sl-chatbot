@@ -666,8 +666,10 @@ def create_bridge_app():
         if not re.fullmatch(r'[0-9a-f-]{36}', customer) or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', call_id):
             await socket.close(code=1008)
             return
-        row = await query("""select a.id,a.customer_id from portal_whatsapp_links l
+        row = await query("""select a.id,a.customer_id,a.name,a.company_name,a.languages,a.tools,a.max_calls,
+            a.version,c.portal_tools,a.greeting,a.system_prompt from portal_whatsapp_links l
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
+            join customers c on c.id=a.customer_id
             where l.id=%s and l.enabled and a.status<>'archived'""", (customer,))
         if not row:
             await socket.close(code=1008)
@@ -682,7 +684,7 @@ def create_bridge_app():
             call_state.start_call(context)
             ready = asyncio.Event()
             ready.set()
-            config = await DatabaseTools().agent_config(context)
+            config = DatabaseTools.format_agent_config(row, context)
             config['enabled_tools'] = [t for t in config['enabled_tools'] if t != 'send_whatsapp_message']
             transport = FastAPIWebsocketTransport(socket, FastAPIWebsocketParams(
                 audio_in_enabled=True, audio_out_enabled=True, serializer=LinkedAudioSerializer(),

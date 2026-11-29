@@ -375,17 +375,6 @@ class DatabaseTools:
                 if context and context.agent_id
                 else agent_ids()
             )
-            if os.environ.get("SERENDIB_INBOUND") == "1":
-                with connection() as db:
-                    row = db.execute(
-                        """select a.name,a.company_name,a.languages,a.max_calls,a.greeting,a.system_prompt
-                           from portal_agents a where a.id=%s and a.customer_id=%s
-                           and a.status<>'archived'""",
-                        (agent_id, customer_id),
-                    ).fetchone()
-                if row is None:
-                    raise RuntimeError("Voice agent is missing from Neon")
-                return {**row, "enabled_tools": list(STANDARD_TOOLS)}
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
@@ -396,22 +385,18 @@ class DatabaseTools:
                 ).fetchone()
             if row is None:
                 raise RuntimeError("Voice agent is missing from Neon")
-            return {
-                "name": row["name"],
-                "company_name": row["company_name"],
-                "languages": row["languages"],
-                "greeting": row["greeting"],
-                "system_prompt": row["system_prompt"],
-                "enabled_tools": [
-                    *STANDARD_TOOLS,
-                    *(tool for tool in row["tools"] if tool in row["portal_tools"]),
-                ],
-                "max_calls": row["max_calls"],
-                "version": row["version"],
-                "outbound": bool(context and context.outbound),
-            }
+            return self.format_agent_config(row, context)
 
         return await asyncio.to_thread(load)
+
+    @staticmethod
+    def format_agent_config(row, context=None):
+        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls")}
+        config["enabled_tools"] = [*STANDARD_TOOLS]
+        if os.environ.get("SERENDIB_INBOUND") != "1":
+            config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
+            config.update(version=row["version"], outbound=bool(context and context.outbound))
+        return config
 
     async def execute(self, name, arguments, context):
         config = await self.agent_config(context)
