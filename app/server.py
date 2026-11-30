@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 
 import aiohttp
+import httpx
 import psycopg
 from aiortc import RTCSessionDescription
 from dotenv import load_dotenv
@@ -650,9 +651,17 @@ def create_bridge_app():
                 except (OSError, TypeError, ValueError, RuntimeError, psycopg.Error) as error:
                     logger.warning('WhatsApp token usage could not be saved: %s', type(error).__name__)
             if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (any(p['name'] == product_photo and p['image_available'] for p in references['products']) or (references.get('website', {}).get('name') == product_photo and references['website'].get('image_url'))):
-                sent = await tools.send_product_image({'product_name': product_photo}, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
-                if not sent['ok']:
-                    reply += '\nSorry, I could not send the photo just now.'
+                try:
+                    async with httpx.AsyncClient(timeout=5) as client:
+                        status = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
+                        status.raise_for_status()
+                        if status.json().get('manual', True):
+                            return {'reply': ''}
+                    sent = await tools.send_product_image({'product_name': product_photo}, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
+                    if not sent['ok']:
+                        reply += '\nSorry, I could not send the photo just now.'
+                except (httpx.HTTPError, ValueError):
+                    return {'reply': ''}
             logger.info('WhatsApp text reply ready in %.0f ms (references %.0f ms, model %.0f ms)', (time.perf_counter() - started) * 1000, references_ms, (time.perf_counter() - model_started) * 1000)
             return {'reply': reply}
 
@@ -680,7 +689,7 @@ def create_bridge_app():
         await capacity.acquire()
         try:
             await socket.accept()
-            context = CallContext(call_id, socket.query_params.get('peer', '')[:50], str(row['id']), str(row['customer_id']), connection_id=customer)
+            context = CallContext(call_id, socket.query_params.get('peer', '')[:50], str(row['id']), str(row['customer_id']), connection_id=customer, peer_jid=socket.query_params.get('jid', '')[:80])
             call_state.start_call(context)
             ready = asyncio.Event()
             ready.set()

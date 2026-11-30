@@ -22,6 +22,7 @@ import (
 	"github.com/coder/websocket"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/polymorfa/hypermeow"
+	"github.com/polymorfa/hypermeow/appstate"
 	"github.com/polymorfa/hypermeow/proto/waCompanionReg"
 	"github.com/polymorfa/hypermeow/proto/waE2E"
 	"github.com/polymorfa/hypermeow/store"
@@ -69,10 +70,13 @@ type manager struct {
 }
 
 type linkedSession struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	client *whatsmeow.Client
-	seen   map[string]struct{}
+	cancel      context.CancelFunc
+	done        chan struct{}
+	client      *whatsmeow.Client
+	seen        map[string]struct{}
+	labels      map[string]string
+	chats       map[string]map[string]bool
+	labelsReady bool
 }
 
 func (m *manager) status(id, status, qr, errText string, seconds int) {
@@ -100,6 +104,7 @@ func (m *manager) run(ctx context.Context, id string) {
 		return
 	}
 	client := whatsmeow.NewClient(device, waLog.Noop)
+	client.EmitLabelEventsOnFullSync = true
 	m.mu.Lock()
 	if session := m.sessions[id]; session != nil {
 		session.client = client
@@ -108,6 +113,26 @@ func (m *manager) run(ctx context.Context, id string) {
 	calls := meow.NewClient(client)
 	client.AddEventHandler(func(evt any) {
 		switch event := evt.(type) {
+		case *events.LabelEdit:
+			m.mu.Lock()
+			if session := m.sessions[id]; session != nil && event.Action != nil {
+				if event.Action.GetDeleted() {
+					delete(session.labels, event.LabelID)
+				} else {
+					session.labels[event.LabelID] = event.Action.GetName()
+				}
+			}
+			m.mu.Unlock()
+		case *events.LabelAssociationChat:
+			m.mu.Lock()
+			if session := m.sessions[id]; session != nil && event.Action != nil {
+				key := event.JID.ToNonAD().String()
+				if session.chats[key] == nil {
+					session.chats[key] = map[string]bool{}
+				}
+				session.chats[key][event.LabelID] = event.Action.GetLabeled()
+			}
+			m.mu.Unlock()
 		case *events.CallOffer:
 			log.Printf("WhatsApp call offer event received for connection %s", id)
 		case *events.Message:
@@ -121,9 +146,41 @@ func (m *manager) run(ctx context.Context, id string) {
 				log.Printf("phone update failed: %v", err)
 			}
 			go client.SendPresence(context.Background(), types.PresenceAvailable)
+			go func() {
+				for ctx.Err() == nil && client.IsConnected() {
+					m.mu.Lock()
+					if s := m.sessions[id]; s != nil {
+						s.labelsReady = false
+						s.labels = map[string]string{}
+						s.chats = map[string]map[string]bool{}
+					}
+					m.mu.Unlock()
+					err := client.FetchAppState(ctx, appstate.WAPatchRegular, true, false)
+					m.mu.Lock()
+					if s := m.sessions[id]; s != nil && s.client == client {
+						s.labelsReady = err == nil && client.IsConnected()
+					}
+					m.mu.Unlock()
+					if err != nil {
+						log.Printf("WhatsApp label sync failed for connection %s: %v", id, err)
+						select {
+						case <-ctx.Done():
+							return
+						case <-time.After(15 * time.Second):
+						}
+						continue
+					}
+					return
+				}
+			}()
 		case *events.LoggedOut:
 			m.status(id, "error", "", "Device was unlinked in WhatsApp", 0)
 		case *events.Disconnected:
+			m.mu.Lock()
+			if session := m.sessions[id]; session != nil {
+				session.labelsReady = false
+			}
+			m.mu.Unlock()
 			if ctx.Err() == nil {
 				m.status(id, "connecting", "", "Reconnecting", 0)
 			}
@@ -171,6 +228,7 @@ func (m *manager) handleCall(ctx context.Context, id string, client *whatsmeow.C
 	}
 	secret := os.Getenv("LINKED_BRIDGE_SECRET")
 	q := url.Values{"customer": {id}, "call": {call.ID()}, "peer": {call.Peer().User}}
+	q.Set("jid", call.Peer().ToNonAD().String())
 	peer := call.Peer()
 	if peer.Server == types.HiddenUserServer {
 		peer, _ = client.Store.LIDs.GetPNForLID(ctx, peer)
@@ -308,12 +366,53 @@ func main() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	http.HandleFunc("/manual-status", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		var b struct{ Connection, Peer string }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,20}@(lid|s\.whatsapp\.net)$`).MatchString(b.Peer) {
+			http.Error(w, "Invalid request", 400)
+			return
+		}
+		jid, err := types.ParseJID(b.Peer)
+		m.mu.Lock()
+		session := m.sessions[b.Connection]
+		var client *whatsmeow.Client
+		if session != nil {
+			client = session.client
+		}
+		m.mu.Unlock()
+		if err != nil || client == nil {
+			http.Error(w, "Unavailable", 503)
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]bool{"manual": m.manualChat(r.Context(), b.Connection, client, jid)})
+	})
+	http.HandleFunc("/mark-manual", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		var b struct{ Connection, Peer string }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,20}@(lid|s\.whatsapp\.net)$`).MatchString(b.Peer) {
+			http.Error(w, "Invalid request", 400)
+			return
+		}
+		jid, err := types.ParseJID(b.Peer)
+		if err != nil || m.markManual(r.Context(), b.Connection, jid) != nil {
+			http.Error(w, "Unable to label chat", 502)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	http.HandleFunc("/send-text", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		var b struct { Connection, Phone, Text string }
+		var b struct{ Connection, Phone, Text string }
 		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,15}$`).MatchString(b.Phone) || len(b.Text) == 0 || len(b.Text) > 4000 {
 			http.Error(w, "Invalid request", http.StatusBadRequest)
 			return
@@ -418,13 +517,82 @@ func (m *manager) start(id string) {
 	defer m.mu.Unlock()
 	if _, ok := m.sessions[id]; !ok {
 		ctx, cancel := context.WithCancel(context.Background())
-		session := &linkedSession{cancel: cancel, done: make(chan struct{}), seen: map[string]struct{}{}}
+		session := &linkedSession{cancel: cancel, done: make(chan struct{}), seen: map[string]struct{}{}, labels: map[string]string{}, chats: map[string]map[string]bool{}}
 		m.sessions[id] = session
 		go func() {
 			defer close(session.done)
 			m.run(ctx, id)
 		}()
 	}
+}
+
+func (m *manager) manualChat(ctx context.Context, id string, client *whatsmeow.Client, jid types.JID) bool {
+	keys := []string{jid.ToNonAD().String()}
+	var alternate types.JID
+	if jid.Server == types.HiddenUserServer {
+		alternate, _ = client.Store.LIDs.GetPNForLID(ctx, jid.ToNonAD())
+	} else if jid.Server == types.DefaultUserServer {
+		alternate, _ = client.Store.LIDs.GetLIDForPN(ctx, jid.ToNonAD())
+	}
+	if !alternate.IsEmpty() {
+		keys = append(keys, alternate.ToNonAD().String())
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.sessions[id]
+	if s == nil || !s.labelsReady {
+		return true
+	}
+	for label, name := range s.labels {
+		if strings.EqualFold(strings.TrimSpace(name), "manual") {
+			for _, key := range keys {
+				if s.chats[key][label] {
+					return true
+				}
+			}
+			if alternate.IsEmpty() {
+				for chat, labels := range s.chats {
+					if labels[label] && !strings.HasSuffix(chat, "@"+jid.Server) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (m *manager) markManual(ctx context.Context, id string, jid types.JID) error {
+	m.mu.Lock()
+	s := m.sessions[id]
+	if s == nil || s.client == nil || !s.labelsReady {
+		m.mu.Unlock()
+		return errors.New("WhatsApp labels are not ready")
+	}
+	client := s.client
+	label := ""
+	for key, name := range s.labels {
+		if strings.EqualFold(strings.TrimSpace(name), "manual") {
+			label = key
+		}
+	}
+	m.mu.Unlock()
+	if label == "" {
+		return errors.New("Create a Manual label in WhatsApp Business first")
+	}
+	if err := client.SendAppState(ctx, appstate.BuildLabelChat(jid.ToNonAD(), label, true)); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.sessions[id] == s {
+		key := jid.ToNonAD().String()
+		if s.chats[key] == nil {
+			s.chats[key] = map[string]bool{}
+		}
+		s.chats[key][label] = true
+	}
+	m.mu.Unlock()
+	return nil
 }
 
 func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsmeow.Client, event *events.Message) {
@@ -494,6 +662,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if inserted.RowsAffected() == 0 || event.Info.IsFromMe {
 		return
 	}
+	if m.manualChat(ctx, id, client, event.Info.Chat) {
+		return
+	}
 	payload, err := json.Marshal(map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text})
 	if err != nil {
 		return
@@ -520,6 +691,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		return
 	}
 	if reply := strings.TrimSpace(result.Reply); reply != "" {
+		if m.manualChat(ctx, id, client, event.Info.Chat) {
+			return
+		}
 		sent, sendErr := client.SendMessage(requestCtx, event.Info.Chat.ToNonAD(), &waE2E.Message{Conversation: proto.String(reply)})
 		status := "sent"
 		var providerID any

@@ -48,6 +48,7 @@ class CallContext:
     customer_id: str = ""
     outbound: bool = False
     connection_id: str = ""
+    peer_jid: str = ""
 
 
 VOICE_TOOLS = [

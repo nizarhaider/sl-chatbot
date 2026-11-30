@@ -340,6 +340,22 @@ def build_pipeline(transport, config, context, state=call_state):
             async def notify_order():
                 try:
                     async with httpx.AsyncClient(timeout=30) as client:
+                        if context.connection_id and context.peer_jid:
+                            try:
+                                for delay in (0, 2, 5):
+                                    if delay:
+                                        await asyncio.sleep(delay)
+                                    labeled = await client.post(
+                                        "http://127.0.0.1:8099/mark-manual",
+                                        headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                                        json={"connection": context.connection_id, "peer": context.peer_jid},
+                                    )
+                                    if labeled.is_success:
+                                        break
+                                if not labeled.is_success:
+                                    logging.getLogger(__name__).error("Could not label order chat as Manual")
+                            except httpx.HTTPError:
+                                logging.getLogger(__name__).exception("Could not label order chat as Manual")
                         response = await client.post(
                             "https://portal.serendibai.lk/api/order-notification",
                             headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
