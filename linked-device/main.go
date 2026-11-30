@@ -308,6 +308,32 @@ func main() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	http.HandleFunc("/send-text", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		var b struct { Connection, Phone, Text string }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,15}$`).MatchString(b.Phone) || len(b.Text) == 0 || len(b.Text) > 4000 {
+			http.Error(w, "Invalid request", http.StatusBadRequest)
+			return
+		}
+		m.mu.Lock()
+		session := m.sessions[b.Connection]
+		m.mu.Unlock()
+		if session == nil || session.client == nil {
+			http.Error(w, "WhatsApp is not connected", http.StatusConflict)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+		defer cancel()
+		_, err := session.client.SendMessage(ctx, types.NewJID(b.Phone, types.DefaultUserServer), &waE2E.Message{Conversation: proto.String(b.Text)})
+		if err != nil {
+			http.Error(w, "Unable to send message", http.StatusBadGateway)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	http.HandleFunc("/send-image", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)

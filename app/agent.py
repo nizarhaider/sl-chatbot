@@ -5,6 +5,7 @@ import os
 import re
 import wave
 
+import httpx
 import phonenumbers
 from google import genai
 from google.genai import errors as genai_errors
@@ -335,6 +336,21 @@ def build_pipeline(transport, config, context, state=call_state):
         result = await DatabaseTools().execute(
             params.function_name, params.arguments, context
         )
+        if params.function_name == "create_order" and result.get("ok") and result.get("order", {}).pop("created", False):
+            async def notify_order():
+                try:
+                    async with httpx.AsyncClient(timeout=30) as client:
+                        response = await client.post(
+                            "https://portal.serendibai.lk/api/order-notification",
+                            headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                            json={"order_id": result["order"]["id"]},
+                        )
+                        response.raise_for_status()
+                except httpx.HTTPError:
+                    logging.getLogger(__name__).exception("Order notification failed")
+            task = asyncio.create_task(notify_order())
+            state.archive_tasks.add(task)
+            task.add_done_callback(state.archive_tasks.discard)
         state.emit(context.call_id, "tool.result", {"name": params.function_name, "result": result})
         state.persist(context.call_id)
         await params.result_callback(result)

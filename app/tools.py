@@ -603,7 +603,7 @@ class DatabaseTools:
                        customer_phone=excluded.customer_phone,customer_name=excluded.customer_name,
                        items=excluded.items,delivery_address=excluded.delivery_address,
                        notes=excluded.notes,updated_at=now()
-                       returning id,customer_name,items,status""",
+                       returning id,customer_name,items,status,(xmax = 0) as created""",
                     (
                         customer_id,
                         agent_id,
