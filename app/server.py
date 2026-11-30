@@ -685,6 +685,7 @@ def create_bridge_app():
             ready = asyncio.Event()
             ready.set()
             config = DatabaseTools.format_agent_config(row, context)
+            config['caller_number'] = socket.query_params.get('phone', '')[:25]
             config['enabled_tools'] = [t for t in config['enabled_tools'] if t != 'send_whatsapp_message']
             transport = FastAPIWebsocketTransport(socket, FastAPIWebsocketParams(
                 audio_in_enabled=True, audio_out_enabled=True, serializer=LinkedAudioSerializer(),

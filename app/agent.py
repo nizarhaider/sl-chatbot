@@ -5,6 +5,7 @@ import os
 import re
 import wave
 
+import phonenumbers
 from google import genai
 from google.genai import errors as genai_errors
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
@@ -278,6 +279,15 @@ def build_pipeline(transport, config, context, state=call_state):
         voice = None
     instant = bool(voice) and direct
     llm_config = {**config, "replicated_voice": bool(voice)}
+    if serendib_agent and not context.outbound:
+        try:
+            number = phonenumbers.parse("+" + config.get("caller_number", ""), None)
+            if phonenumbers.is_valid_number(number):
+                llm_config["caller_number"] = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+            else:
+                llm_config["caller_number"] = ""
+        except phonenumbers.NumberParseException:
+            llm_config["caller_number"] = ""
     llm = CallGeminiService(
         context,
         state,

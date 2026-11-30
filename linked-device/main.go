@@ -131,7 +131,7 @@ func (m *manager) run(ctx context.Context, id string) {
 	})
 	calls.OnIncomingCall(func(call *meow.Call) {
 		log.Printf("WhatsApp call offer accepted by adapter for connection %s", id)
-		go m.handleCall(ctx, id, call)
+		go m.handleCall(ctx, id, client, call)
 	})
 	if client.Store.ID == nil {
 		qr, err := client.GetQRChannel(ctx)
@@ -159,7 +159,7 @@ func (m *manager) run(ctx context.Context, id string) {
 	<-ctx.Done()
 	m.status(id, "offline", "", "", 0)
 }
-func (m *manager) handleCall(ctx context.Context, id string, call *meow.Call) {
+func (m *manager) handleCall(ctx context.Context, id string, client *whatsmeow.Client, call *meow.Call) {
 	var enabled, voiceEnabled bool
 	if err := m.db.QueryRow(ctx, `select enabled,voice_enabled from portal_whatsapp_links where id=$1`, id).Scan(&enabled, &voiceEnabled); err != nil {
 		log.Printf("incoming call state lookup failed for connection %s: %v", id, err)
@@ -171,6 +171,13 @@ func (m *manager) handleCall(ctx context.Context, id string, call *meow.Call) {
 	}
 	secret := os.Getenv("LINKED_BRIDGE_SECRET")
 	q := url.Values{"customer": {id}, "call": {call.ID()}, "peer": {call.Peer().User}}
+	peer := call.Peer()
+	if peer.Server == types.HiddenUserServer {
+		peer, _ = client.Store.LIDs.GetPNForLID(ctx, peer)
+	}
+	if peer.Server == types.DefaultUserServer {
+		q.Set("phone", peer.User)
+	}
 	h := http.Header{}
 	h.Set("Authorization", "Bearer "+secret)
 	ws, _, err := websocket.Dial(ctx, "ws://127.0.0.1:8098/call?"+q.Encode(), &websocket.DialOptions{HTTPHeader: h})
