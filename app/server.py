@@ -6,7 +6,7 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass, field
 
 import aiohttp
@@ -572,15 +572,38 @@ class LinkedAudioSerializer(FrameSerializer):
 
 
 def create_bridge_app():
+    async def retry_notifications():
+        async with httpx.AsyncClient(timeout=35) as client:
+            while True:
+                try:
+                    job = await query("""select order_id from portal_notification_deliveries
+                        where (status='pending' and next_attempt_at<=now())
+                           or (status='processing' and lease_until<now())
+                        order by next_attempt_at limit 1""")
+                    if job:
+                        response = await client.post(
+                            'https://portal.serendibai.lk/api/order-notification',
+                            headers={'Authorization': f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                            json={'order_id': str(job['order_id'])},
+                        )
+                        response.raise_for_status()
+                except (httpx.HTTPError, psycopg.Error, OSError):
+                    logger.exception('Notification retry failed')
+                await asyncio.sleep(10)
+
     @asynccontextmanager
     async def bridge_lifespan(app):
         app.state.chat_client = genai.Client(api_key=os.environ['GEMINI_API_KEY'])
+        retries = asyncio.create_task(retry_notifications())
         yield
+        retries.cancel()
+        with suppress(asyncio.CancelledError):
+            await retries
         await app.state.chat_client.aio.aclose()
         await call_state.close()
 
     app = FastAPI(lifespan=bridge_lifespan)
-    capacity = asyncio.Semaphore(1)
+    active_connections = set()
 
     @app.get('/health')
     async def health():
@@ -683,10 +706,10 @@ def create_bridge_app():
         if not row:
             await socket.close(code=1008)
             return
-        if capacity.locked():
+        if customer in active_connections:
             await socket.close(code=1013)
             return
-        await capacity.acquire()
+        active_connections.add(customer)
         try:
             await socket.accept()
             context = CallContext(call_id, socket.query_params.get('peer', '')[:50], str(row['id']), str(row['customer_id']), connection_id=customer, peer_jid=socket.query_params.get('jid', '')[:80])
@@ -703,7 +726,7 @@ def create_bridge_app():
             await run_agent(None, context, ready, config=config, transport=transport)
         finally:
             call_state.end_call(call_id)
-            capacity.release()
+            active_connections.discard(customer)
 
     return app
 

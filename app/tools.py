@@ -617,6 +617,17 @@ class DatabaseTools:
                     ),
                 ).fetchone()
                 row["id"] = str(row["id"])
+                if row["created"]:
+                    db.execute(
+                        """with event as (insert into portal_notification_events(order_id) values(%s) on conflict do nothing returning order_id),
+                           recipients as (select event.order_id,'email' as channel,unnest(s.emails) as destination from event
+                           join portal_notification_settings s on s.customer_id=%s where s.order_enabled
+                           union all select event.order_id,'whatsapp',unnest(s.whatsapp_numbers) from event
+                           join portal_notification_settings s on s.customer_id=%s where s.order_enabled)
+                           insert into portal_notification_deliveries(order_id,channel,destination)
+                           select order_id,channel,destination from recipients on conflict do nothing""",
+                        (row["id"], customer_id, customer_id),
+                    )
                 db.execute(
                     "insert into portal_events(customer_id,agent_id,action,detail) values(%s,%s,'order.placed',%s)",
                     (customer_id, agent_id, f"{customer} · {len(items)} items"),
