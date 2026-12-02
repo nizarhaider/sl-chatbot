@@ -656,6 +656,12 @@ def create_bridge_app():
             return {'reply': ''}
         link, references = data
         instructions = [BUSINESS_SCOPE, 'You are this business’s customer service agent. Use only the supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is not available, say so briefly. Do not claim stock or variant availability unless the reference data confirms it. Follow the text reply instructions only; call instructions and opening greetings do not apply. Reply naturally in the language the sender used. Do not ask them to choose a language or present a language selector. Keep replies concise. Do not claim to have made bookings, orders, tickets, or other changes. If asked to do something you cannot do in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
+        if body.get('image_attached') == 'true':
+            instructions.append('The customer attached a photo, but you cannot view it. Do not identify the image or claim its availability. Ask the customer for the product name or a link.')
+        can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
+        if can_order:
+            instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
+            instructions.append('For an order, collect and repeat the customer name, phone number, exact product names, quantities, and delivery details. Ask the customer to confirm the complete order. Only after a clear affirmative confirmation, include order with confirmed=true and these exact details. Otherwise omit order. Never say the order was placed; the system confirms it after saving.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -678,9 +684,9 @@ def create_bridge_app():
                     contents=contents,
                     config=genai.types.GenerateContentConfig(
                         system_instruction='\n\n'.join(part for part in instructions if part),
-                        max_output_tokens=200,
+                        max_output_tokens=400,
                         response_mime_type='application/json',
-                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}}, 'required': ['reply', 'product_photo']},
+                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer'}}, 'required': ['name', 'quantity']}}}, 'required': ['confirmed', 'customer_name', 'customer_phone', 'items']}}, 'required': ['reply', 'product_photo']},
                         thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                     ),
                 )
@@ -690,6 +696,37 @@ def create_bridge_app():
             except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as error:
                 logger.warning('WhatsApp text response failed after %.0f ms: %s', (time.perf_counter() - model_started) * 1000, type(error).__name__)
                 return {'reply': ''}
+            order = response.get('order')
+            if can_order and isinstance(order, dict) and order.get('confirmed') is True:
+                previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
+                name = str(order.get('customer_name', '')).strip()
+                phone = re.sub(r'\D', '', str(order.get('customer_phone', '')))
+                digits = re.sub(r'\D', '', previous)
+                items = order.get('items') or []
+                address = str(order.get('delivery_address') or '').strip()
+                notes = str(order.get('notes') or '').strip()
+                confirmed = bool(re.fullmatch(r'\s*(?:yes|yeah|yep|correct|confirm|confirmed|ok|okay|ඔව්|හරි|ஆம்|சரி)[.!\s]*', text, re.IGNORECASE))
+                valid = confirmed and (not address or address.casefold() in previous.casefold()) and (not notes or notes.casefold() in previous.casefold()) and name and name.casefold() in previous.casefold() and len(phone) >= 9 and phone[-9:] in digits and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity'), int) and not isinstance(item['quantity'], bool) and 1 <= item['quantity'] <= 999 and re.search(r'(?<!\d)' + str(item['quantity']) + r'(?!\d)', previous) for item in items)
+                if valid:
+                    context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone='', agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
+                    placed = await tools.execute('create_order', order, context)
+                    if placed.get('ok'):
+                        reply = 'உங்கள் ஆர்டர் பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order has been placed.'
+                        if placed.get('order', {}).get('created'):
+                            async def notify_order():
+                                try:
+                                    async with httpx.AsyncClient(timeout=30) as client:
+                                        response = await client.post('https://portal.serendibai.lk/api/order-notification', headers={'Authorization': f'Bearer {secret}'}, json={'order_id': placed['order']['id']})
+                                        response.raise_for_status()
+                                except httpx.HTTPError:
+                                    logger.exception('Order notification failed')
+                            task = asyncio.create_task(notify_order())
+                            call_state.archive_tasks.add(task)
+                            task.add_done_callback(call_state.archive_tasks.discard)
+                    else:
+                        reply = 'மன்னிக்கவும், ஆர்டரை பதிவு செய்ய முடியவில்லை. மீண்டும் முயற்சிக்கவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'සමාවන්න, ඇණවුම සටහන් කළ නොහැකි වුණා. නැවත උත්සාහ කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Sorry, I could not place the order. Please try again.'
+                else:
+                    reply = 'ஆர்டரை பதிவு செய்வதற்கு முன் உங்கள் பெயர், தொலைபேசி எண், பொருட்கள், அளவுகள் மற்றும் விநியோக விவரங்களை உறுதிப்படுத்தவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඇණවුම සටහන් කිරීමට පෙර ඔබගේ නම, දුරකථන අංකය, භාණ්ඩ, ප්‍රමාණ සහ බෙදාහැරීමේ විස්තර තහවුරු කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Please confirm your name, phone number, items, quantities and delivery details before I place the order.'
             model_ms = (time.perf_counter() - model_started) * 1000
             if result.usage_metadata:
                 async def save_usage():

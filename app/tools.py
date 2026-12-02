@@ -598,7 +598,7 @@ class DatabaseTools:
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,c.website_url
+                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url
                        from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                        join customers c on c.id=l.customer_id
                        where l.id=%s and l.enabled and l.message_replies_enabled and a.status<>'archived'""",

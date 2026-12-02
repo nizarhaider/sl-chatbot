@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -644,6 +645,13 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if text == "" && event.Message.GetExtendedTextMessage() != nil {
 		text = strings.TrimSpace(event.Message.GetExtendedTextMessage().GetText())
 	}
+	image := event.Message.GetImageMessage()
+	if text == "" && image != nil {
+		text = strings.TrimSpace(image.GetCaption())
+		if text == "" {
+			text = "[Photo attached]"
+		}
+	}
 	if text == "" {
 		return
 	}
@@ -686,7 +694,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
 		return
 	}
-	payload, err := json.Marshal(map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text})
+	payload, err := json.Marshal(map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil)})
 	if err != nil {
 		return
 	}
