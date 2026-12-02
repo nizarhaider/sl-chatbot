@@ -333,15 +333,15 @@ class DatabaseTools:
                     if urlsplit(image_url).scheme not in ("http", "https"):
                         image_url = ""
                     description = html.unescape(re.sub(r"<[^>]*>", " ", p.get("description") or ""))[:5000]
-                    db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,currency,stock,status,website_id,website_image_url)
-                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,%s,%s,%s)
+                    db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,currency,stock,status,website_id,website_image_url,website_in_stock)
+                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,%s,%s,%s,%s)
                         on conflict(customer_id,website_id) where website_id is not null do update set
                         name=excluded.name,sku=excluded.sku,description=excluded.description,category=excluded.category,
                         price=excluded.price,currency=excluded.currency,stock=excluded.stock,status=excluded.status,
-                        website_image_url=excluded.website_image_url,image=null,image_type=null,updated_at=now()""",
+                        website_image_url=excluded.website_image_url,website_in_stock=excluded.website_in_stock,image=null,image_type=null,updated_at=now()""",
                         (customer_id, html.unescape(p["name"])[:200], (p.get("sku") or "")[:100], description,
                          (p.get("categories") or [{}])[0].get("name", "Product")[:100], price, currency,
-                         0 if p.get("is_in_stock") is False else None, "active", source_id, image_url))
+                         0 if p.get("is_in_stock") is False else None, "active", source_id, image_url, p.get("is_in_stock")))
                 db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
                 return len(products)
         return await asyncio.to_thread(save)
@@ -429,7 +429,7 @@ class DatabaseTools:
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by rank desc limit 5
                        ), products as (
-                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,(image is not null or website_image_url<>'') as image_available
+                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=%s and status='active'
                            and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                 @@ websearch_to_tsquery('simple',%s) or name ilike %s)
@@ -583,7 +583,7 @@ class DatabaseTools:
                         row["id"] = str(row["id"])
                 else:
                     rows = db.execute(
-                        """select name,sku,description,category,unit,price,currency,stock,status,(image is not null or website_image_url<>'') as image_available
+                        """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=%s and status='active'
                            and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                 @@ websearch_to_tsquery('simple',%s) or name ilike %s)
