@@ -641,10 +641,6 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        if link['website_url'] and not references['products']:
-            website_result = await tools.website_search(link['website_url'], text[:300])
-            if website_result:
-                references['website'] = website_result
         instructions = ['You are this business’s customer service agent. Stay within the business, its services, products, and customer support. Politely redirect unrelated requests without answering them. Use only the supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is not available, say so briefly. Follow the text reply instructions only; call instructions and opening greetings do not apply. Reply naturally in the language the sender used. Do not ask them to choose a language or present a language selector. Keep replies concise. Do not claim to have made bookings, orders, tickets, or other changes. If asked to do something you cannot do in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
