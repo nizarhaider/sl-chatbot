@@ -678,14 +678,18 @@ def create_bridge_app():
                 return {'reply': ''}
             model_ms = (time.perf_counter() - model_started) * 1000
             if result.usage_metadata:
-                try:
-                    await tools.record_text_usage(
-                        f'{connection_id}:{message_id}', link['customer_id'], link['agent_id'],
-                        model, result.usage_metadata.model_dump(mode='json', exclude_none=True),
-                        connection_id, message_id,
-                    )
-                except (OSError, TypeError, ValueError, RuntimeError, psycopg.Error) as error:
-                    logger.warning('WhatsApp token usage could not be saved: %s', type(error).__name__)
+                async def save_usage():
+                    try:
+                        await tools.record_text_usage(
+                            f'{connection_id}:{message_id}', link['customer_id'], link['agent_id'],
+                            model, result.usage_metadata.model_dump(mode='json', exclude_none=True),
+                            connection_id, message_id,
+                        )
+                    except (OSError, TypeError, ValueError, RuntimeError, psycopg.Error) as error:
+                        logger.warning('WhatsApp token usage could not be saved: %s', type(error).__name__)
+                task = asyncio.create_task(save_usage())
+                call_state.archive_tasks.add(task)
+                task.add_done_callback(call_state.archive_tasks.discard)
             if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (any(p['name'] == product_photo and p['image_available'] for p in references['products']) or any(p.get('name') == product_photo and p.get('image_url') for p in references.get('website', {}).get('products', [references.get('website', {})]))):
                 try:
                     async with httpx.AsyncClient(timeout=5) as client:
