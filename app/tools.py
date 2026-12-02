@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import html
 import ipaddress
 import json
@@ -251,9 +252,12 @@ class ProductData(HTMLParser):
         self.in_json = False
         self.parts = []
         self.products = []
+        self.links = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == "script" and dict(attrs).get("type", "").lower() == "application/ld+json":
+        if tag == "a":
+            self.links.append(dict(attrs).get("href", ""))
+        if tag == "script" and dict(attrs).get("type", "").lower().split(";")[0] == "application/ld+json":
             self.in_json = True
             self.parts = []
 
@@ -372,23 +376,134 @@ class DatabaseTools:
     async def import_website(self, customer_id, website):
         domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
         if not domain:
-            raise ValueError("Save a website address first.")
+            raise ValueError("Enter a website address.")
+
+        async def fetch(url):
+            body, kind, final = await public_get(url)
+            if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain:
+                raise ValueError("Website redirected to a different domain")
+            return body, kind, final
+
+        async def read_json(url):
+            body, kind, _ = await fetch(url)
+            if "json" not in kind.lower():
+                raise ValueError("Not a JSON catalogue")
+            return json.loads(body)
+
+        async def detect(url):
+            try:
+                return await read_json(url)
+            except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError):
+                return None
+
+        woo_url = urljoin(website, "/wp-json/wc/store/v1/products")
+        shop_url = urljoin(website, "/products.json")
+        woo, shop, cart = await asyncio.gather(
+            detect(woo_url + "?per_page=100&page=1"),
+            detect(shop_url + "?limit=250&page=1"),
+            detect(urljoin(website, "/cart.js")),
+        )
         products = []
-        for page in range(1, 22):
-            url = urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"per_page": 100, "page": page})
-            body, content_type, final = await public_get(url)
-            if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in content_type.lower():
-                raise ValueError("This website does not expose a supported product catalogue.")
-            batch = json.loads(body)
-            if not isinstance(batch, list) or any(not isinstance(p, dict) or not p.get("id") or not p.get("name") for p in batch):
-                raise ValueError("The website returned an invalid product catalogue.")
-            products.extend(batch)
-            if len(batch) < 100:
-                break
+        complete = False
+        source = "website"
+        if isinstance(woo, list) and woo:
+            source, complete = "WooCommerce", True
+            batch = woo
+            for page in range(1, 22):
+                if any(not isinstance(p, dict) or not p.get("id") or not p.get("name") for p in batch):
+                    raise ValueError("Invalid product catalogue")
+                for p in batch:
+                    prices = p.get("prices") or {}
+                    raw = prices.get("price")
+                    price = int(raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if raw not in (None, "") else None
+                    images = p.get("images") or []
+                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": p.get("description") or "", "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "currency": prices.get("currency_code") or "", "image": images[0].get("src", "") if images else "", "available": p.get("is_in_stock")})
+                if len(batch) < 100:
+                    break
+                batch = await read_json(woo_url + "?" + urlencode({"per_page": 100, "page": page + 1}))
+                if not isinstance(batch, list):
+                    raise TypeError("Incomplete product catalogue")
+            else:
+                raise ValueError("The catalogue exceeds 2,000 products")
+        elif isinstance(shop, dict) and isinstance(shop.get("products"), list) and shop["products"]:
+            source, complete = "Shopify", True
+            batch = shop["products"]
+            currency = cart.get("currency", "") if isinstance(cart, dict) else ""
+            for page in range(1, 10):
+                if any(not isinstance(p, dict) or not p.get("id") or not p.get("title") for p in batch):
+                    raise ValueError("Invalid product catalogue")
+                for p in batch:
+                    variants = p.get("variants") or []
+                    values = {str(v.get("price")) for v in variants if isinstance(v, dict) and v.get("price") not in (None, "")}
+                    value = next(iter(values)) if len(values) == 1 else ""
+                    price = value if re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", value) and re.fullmatch(r"[A-Z]{3}", str(currency)) else None
+                    availability = [v.get("available") for v in variants if isinstance(v, dict) and isinstance(v.get("available"), bool)]
+                    images = p.get("images") or []
+                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": p.get("body_html") or "", "category": p.get("product_type") or "Product", "price": price, "currency": currency, "image": images[0].get("src", "") if images else "", "available": any(availability) if availability else None})
+                if len(batch) < 250:
+                    break
+                result = await read_json(shop_url + "?" + urlencode({"limit": 250, "page": page + 1}))
+                if not isinstance(result, dict) or not isinstance(result.get("products"), list):
+                    raise TypeError("Incomplete product catalogue")
+                batch = result["products"]
+            else:
+                raise ValueError("The catalogue exceeds 2,000 products")
         else:
-            raise ValueError("The catalogue exceeds 2,000 products.")
-        if len(products) > 2000:
-            raise ValueError("The catalogue exceeds 2,000 products.")
+            async def page(url):
+                try:
+                    body, kind, final = await fetch(url)
+                    if "html" not in kind.lower():
+                        return None, final
+                    parser = ProductData()
+                    parser.feed(body.decode("utf-8", errors="replace"))
+                    return parser, final
+                except (ValueError, aiohttp.ClientError, TimeoutError, OSError):
+                    return None, url
+            root, final = await page(website)
+            if not root:
+                raise ValueError("The website could not be read")
+            links = []
+            for href in root.links:
+                url = urljoin(final, href).split("#")[0]
+                parsed = urlsplit(url)
+                if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower().removeprefix("www.") == domain and url not in links and url != final and not parsed.query:
+                    links.append(url)
+            links.sort(key=lambda u: not bool(re.search(r"product|shop|store|collection|catalog|item", urlsplit(u).path, re.IGNORECASE)))
+            pages = [(root, final), *(await asyncio.gather(*(page(url) for url in links[:18])))]
+            nested = []
+            seen = {final, *links[:18]}
+            for parser, url in pages[1:]:
+                if not parser:
+                    continue
+                for href in parser.links:
+                    candidate = urljoin(url, href).split("#")[0]
+                    parsed = urlsplit(candidate)
+                    if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower().removeprefix("www.") == domain and candidate not in seen and not parsed.query:
+                        seen.add(candidate)
+                        nested.append(candidate)
+            nested.sort(key=lambda u: not bool(re.search(r"product|shop|store|collection|catalog|item", urlsplit(u).path, re.IGNORECASE)))
+            pages.extend(await asyncio.gather(*(page(url) for url in nested[:18])))
+            for parser, url in pages:
+                if not parser:
+                    continue
+                for product in parser.products:
+                    item = website_product(product, url)
+                    if not item["name"]:
+                        continue
+                    offers = product.get("offers") or {}
+                    offer = offers[0] if isinstance(offers, list) and offers else offers if isinstance(offers, dict) else {}
+                    availability = str(offer.get("availability", "")).rsplit("/", 1)[-1]
+                    price = str(offer.get("price", ""))
+                    if not re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", price) or not re.fullmatch(r"[A-Z]{3}", item["currency"]):
+                        price = None
+                    product_url = urljoin(url, str(product.get("url") or url)).split("#")[0]
+                    if (urlsplit(product_url).hostname or "").lower().removeprefix("www.") != domain:
+                        product_url = url
+                    key = hashlib.sha256((product_url + "\n" + item["name"]).encode()).hexdigest()
+                    products.append({"id": "structured:" + key, "name": item["name"], "sku": str(product.get("sku") or ""), "description": item["description"], "category": "Product", "price": price, "currency": item["currency"], "image": item["image_url"], "available": True if availability == "InStock" else False if availability == "OutOfStock" else None})
+        products = list({p["id"]: p for p in products}.values())
+        if not products or len(products) > 2000:
+            raise ValueError("No complete catalogue found or catalogue exceeds 2,000 products")
 
         def save():
             with connection() as db:
@@ -396,28 +511,24 @@ class DatabaseTools:
                 db.execute("update customers set website_url=%s where id=%s", (website, customer_id))
                 ids = []
                 for p in products:
-                    source_id = str(p["id"])
+                    source_id = p["id"]
                     ids.append(source_id)
-                    prices = p.get("prices") or {}
-                    raw = prices.get("price")
-                    price = int(raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if raw not in (None, "") else None
-                    currency = prices.get("currency_code") or "LKR"
-                    images = p.get("images") or []
-                    image_url = images[0].get("src", "") if images else ""
+                    image_url = str(p["image"] or "")
                     if urlsplit(image_url).scheme not in ("http", "https"):
                         image_url = ""
-                    description = html.unescape(re.sub(r"<[^>]*>", " ", p.get("description") or ""))[:5000]
+                    description = html.unescape(re.sub(r"<[^>]*>", " ", str(p["description"])))[:5000]
                     db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,currency,stock,status,website_id,website_image_url,website_in_stock)
-                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,%s,%s,%s,%s)
+                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,'active',%s,%s,%s)
                         on conflict(customer_id,website_id) where website_id is not null do update set
                         name=excluded.name,sku=excluded.sku,description=excluded.description,category=excluded.category,
                         price=excluded.price,currency=excluded.currency,stock=excluded.stock,status=excluded.status,
                         website_image_url=excluded.website_image_url,website_in_stock=excluded.website_in_stock,image=null,image_type=null,updated_at=now()""",
-                        (customer_id, html.unescape(p["name"])[:200], (p.get("sku") or "")[:100], description,
-                         (p.get("categories") or [{}])[0].get("name", "Product")[:100], price, currency,
-                         0 if p.get("is_in_stock") is False else None, "active", source_id, image_url, p.get("is_in_stock")))
-                db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
-                return len(products)
+                        (customer_id, html.unescape(str(p["name"]))[:200], str(p["sku"] or "")[:100], description,
+                         str(p["category"] or "Product")[:100], p["price"], str(p["currency"] or "")[:10],
+                         0 if p["available"] is False else None, source_id, image_url, p["available"]))
+                if complete:
+                    db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
+                return {"count": len(products), "source": source, "complete": complete}
         return await asyncio.to_thread(save)
 
     async def website_url(self, customer_id):

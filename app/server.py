@@ -36,6 +36,7 @@ load_dotenv()
 
 from app.agent import prewarm, run_agent
 from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
+from app.prompts import BUSINESS_SCOPE
 from app.store import call_state
 from app.tools import CallContext, DatabaseTools, connection, whatsapp_api
 
@@ -632,8 +633,8 @@ def create_bridge_app():
                         db.execute('insert into portal_documents(customer_id,name,content,bytes,type) values(%s,%s,%s,%s,%s)', (customer, 'Website knowledge.md', content, len(content.encode()), 'md'))
                 await asyncio.to_thread(save)
                 return {'count': count}
-            return {'count': await DatabaseTools().import_website(customer, website)}
-        except (ValueError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error) as error:
+            return await DatabaseTools().import_website(customer, website)
+        except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error) as error:
             logger.warning('Website import failed: %s', type(error).__name__)
             raise HTTPException(status_code=400, detail='Could not import this website. Check that it is public and supports this import.') from error
 
@@ -654,7 +655,7 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        instructions = ['You are this business’s customer service agent. Stay within the business, its services, products, and customer support. Politely redirect unrelated requests without answering them. Use only the supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is not available, say so briefly. Do not claim stock or variant availability unless the reference data confirms it. Follow the text reply instructions only; call instructions and opening greetings do not apply. Reply naturally in the language the sender used. Do not ask them to choose a language or present a language selector. Keep replies concise. Do not claim to have made bookings, orders, tickets, or other changes. If asked to do something you cannot do in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
+        instructions = [BUSINESS_SCOPE, 'You are this business’s customer service agent. Use only the supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is not available, say so briefly. Do not claim stock or variant availability unless the reference data confirms it. Follow the text reply instructions only; call instructions and opening greetings do not apply. Reply naturally in the language the sender used. Do not ask them to choose a language or present a language selector. Keep replies concise. Do not claim to have made bookings, orders, tickets, or other changes. If asked to do something you cannot do in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
