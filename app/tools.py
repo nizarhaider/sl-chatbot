@@ -104,9 +104,10 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "create_order",
-        "Create an order after confirming the caller's name, items and quantities.",
+        "Create an order only after confirming the customer's name, phone number, items, quantities and any delivery details.",
         {
             "customer_name": {"type": "string"},
+            "customer_phone": {"type": "string", "description": "Phone number provided and confirmed by the customer."},
             "items": {
                 "type": "array",
                 "items": {
@@ -121,7 +122,7 @@ VOICE_TOOLS = [
             "delivery_address": {"type": "string"},
             "notes": {"type": "string"},
         },
-        ["customer_name", "items"],
+        ["customer_name", "customer_phone", "items"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -678,6 +679,11 @@ class DatabaseTools:
                 return {"ok": True, "appointment": row}
             if name == "create_order":
                 customer = str(arguments.get("customer_name", "")).strip()[:150]
+                try:
+                    number = phonenumbers.parse(str(arguments.get("customer_phone", "")), "LK")
+                    phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164) if phonenumbers.is_valid_number(number) else ""
+                except phonenumbers.NumberParseException:
+                    phone = ""
                 items = [
                     {
                         "name": str(item.get("name", "")).strip()[:200],
@@ -688,6 +694,7 @@ class DatabaseTools:
                 ]
                 if (
                     not customer
+                    or not phone
                     or not items
                     or any(
                         not item["name"] or not 1 <= item["quantity"] <= 999
@@ -696,7 +703,7 @@ class DatabaseTools:
                 ):
                     return {
                         "ok": False,
-                        "error": "Confirm a name and valid item quantities.",
+                        "error": "Confirm a name, valid phone number and item quantities.",
                     }
                 row = db.execute(
                     """insert into portal_orders
@@ -711,7 +718,7 @@ class DatabaseTools:
                         customer_id,
                         agent_id,
                         context.call_id,
-                        context.caller_phone,
+                        phone,
                         customer,
                         Jsonb(items),
                         str(arguments.get("delivery_address", ""))[:1000],

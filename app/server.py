@@ -731,7 +731,7 @@ def create_bridge_app():
         active_connections.add(customer)
         try:
             await socket.accept()
-            context = CallContext(call_id, socket.query_params.get('peer', '')[:50], str(row['id']), str(row['customer_id']), connection_id=customer, peer_jid=socket.query_params.get('jid', '')[:80])
+            context = CallContext(call_id, socket.query_params.get('phone', '')[:25], str(row['id']), str(row['customer_id']), connection_id=customer, peer_jid=socket.query_params.get('jid', '')[:80])
             call_state.start_call(context)
             ready = asyncio.Event()
             ready.set()
