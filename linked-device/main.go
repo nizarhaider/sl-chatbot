@@ -407,6 +407,22 @@ func main() {
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+	http.HandleFunc("/import-website", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
+			http.Error(w, "Unauthorized", http.StatusUnauthorized)
+			return
+		}
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://127.0.0.1:8098/import-website", http.MaxBytesReader(w, r.Body, 1024))
+		if err != nil { http.Error(w, "Import unavailable", http.StatusBadGateway); return }
+		req.Header.Set("Authorization", r.Header.Get("Authorization"))
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil { http.Error(w, "Import unavailable", http.StatusBadGateway); return }
+		defer resp.Body.Close()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(resp.StatusCode)
+		io.Copy(w, io.LimitReader(resp.Body, 4096))
+	})
 	http.HandleFunc("/send-text", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)

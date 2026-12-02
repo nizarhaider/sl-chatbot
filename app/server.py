@@ -609,6 +609,21 @@ def create_bridge_app():
     async def health():
         return {'status': 'ready'}
 
+    @app.post('/import-website')
+    async def import_website(request: Request):
+        secret = os.environ.get('LINKED_BRIDGE_SECRET', '')
+        if not secret or not hmac.compare_digest(request.headers.get('authorization', ''), f'Bearer {secret}'):
+            raise HTTPException(status_code=401)
+        body = await request.json()
+        customer = body.get('customer', '')
+        if not isinstance(customer, str) or not re.fullmatch(r'[0-9a-f-]{36}', customer):
+            raise HTTPException(status_code=400)
+        try:
+            return {'count': await DatabaseTools().import_website(customer)}
+        except (ValueError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error) as error:
+            logger.warning('Website import failed: %s', type(error).__name__)
+            raise HTTPException(status_code=400, detail='Could not import this website. Check that its WooCommerce catalogue is publicly accessible.') from error
+
     @app.post('/message')
     async def linked_message(request: Request):
         started = time.perf_counter()
@@ -626,7 +641,7 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        if link['website_url']:
+        if link['website_url'] and not references['products']:
             website_result = await tools.website_search(link['website_url'], text[:300])
             if website_result:
                 references['website'] = website_result

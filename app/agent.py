@@ -333,9 +333,16 @@ def build_pipeline(transport, config, context, state=call_state):
 
     async def execute(params):
         state.emit(context.call_id, "tool.call", {"name": params.function_name, "arguments": params.arguments})
-        result = await DatabaseTools().execute(
-            params.function_name, params.arguments, context
-        )
+        async def waiting_update():
+            await asyncio.sleep(5)
+            await worker.queue_frame(LLMMessagesAppendFrame([{"role": "system", "content": "The lookup is still running. Briefly tell the caller in their language that it is taking longer and ask them to wait a little longer. Do not invent a result."}], run_llm=True))
+
+        pending = asyncio.create_task(waiting_update()) if params.function_name in ("search_products", "search_knowledge") else None
+        try:
+            result = await DatabaseTools().execute(params.function_name, params.arguments, context)
+        finally:
+            if pending:
+                pending.cancel()
         if params.function_name == "create_order" and result.get("ok") and result.get("order", {}).pop("created", False):
             async def notify_order():
                 try:

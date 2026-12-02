@@ -292,6 +292,60 @@ class DatabaseTools:
             logger.warning("Website lookup failed", exc_info=True)
         return None
 
+    async def import_website(self, customer_id):
+        website = await self.website_url(customer_id)
+        domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
+        if not domain:
+            raise ValueError("Save a website address first.")
+        products = []
+        for page in range(1, 22):
+            url = urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"per_page": 100, "page": page})
+            body, content_type, final = await public_get(url)
+            if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in content_type.lower():
+                raise ValueError("This website does not expose a supported product catalogue.")
+            batch = json.loads(body)
+            if not isinstance(batch, list) or any(not isinstance(p, dict) or not p.get("id") or not p.get("name") for p in batch):
+                raise ValueError("The website returned an invalid product catalogue.")
+            products.extend(batch)
+            if len(batch) < 100:
+                break
+        else:
+            raise ValueError("The catalogue exceeds 2,000 products.")
+        if len(products) > 2000:
+            raise ValueError("The catalogue exceeds 2,000 products.")
+
+        def save():
+            with connection() as db:
+                db.execute("select id from customers where id=%s for update", (customer_id,))
+                current = db.execute("select website_url from customers where id=%s", (customer_id,)).fetchone()
+                if not current or current["website_url"] != website:
+                    raise ValueError("Website changed during import. Please try again.")
+                ids = []
+                for p in products:
+                    source_id = str(p["id"])
+                    ids.append(source_id)
+                    prices = p.get("prices") or {}
+                    raw = prices.get("price")
+                    price = int(raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if raw not in (None, "") else None
+                    currency = prices.get("currency_code") or "LKR"
+                    images = p.get("images") or []
+                    image_url = images[0].get("src", "") if images else ""
+                    if urlsplit(image_url).scheme not in ("http", "https"):
+                        image_url = ""
+                    description = html.unescape(re.sub(r"<[^>]*>", " ", p.get("description") or ""))[:5000]
+                    db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,currency,stock,status,website_id,website_image_url)
+                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,%s,%s,%s)
+                        on conflict(customer_id,website_id) where website_id is not null do update set
+                        name=excluded.name,sku=excluded.sku,description=excluded.description,category=excluded.category,
+                        price=excluded.price,currency=excluded.currency,stock=excluded.stock,status=excluded.status,
+                        website_image_url=excluded.website_image_url,image=null,image_type=null,updated_at=now()""",
+                        (customer_id, html.unescape(p["name"])[:200], (p.get("sku") or "")[:100], description,
+                         (p.get("categories") or [{}])[0].get("name", "Product")[:100], price, currency,
+                         0 if p.get("is_in_stock") is False else None, "active", source_id, image_url))
+                db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
+                return len(products)
+        return await asyncio.to_thread(save)
+
     async def website_url(self, customer_id):
         def load():
             with connection() as db:
@@ -375,7 +429,7 @@ class DatabaseTools:
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by rank desc limit 5
                        ), products as (
-                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,image is not null as image_available
+                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=%s and status='active'
                            and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                 @@ websearch_to_tsquery('simple',%s) or name ilike %s)
@@ -448,7 +502,7 @@ class DatabaseTools:
             return await self.send_product_image(arguments, context)
         try:
             result = await asyncio.to_thread(self._execute, name, arguments, context)
-            if name in ("search_knowledge", "search_products"):
+            if name == "search_knowledge":
                 website = await self.website_url(context.customer_id)
                 if website:
                     item = await self.website_search(website, str(arguments.get("query", "")))
@@ -469,8 +523,8 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                    """select name,image,image_type from portal_products
-                       where customer_id=%s and status='active' and image is not null
+                    """select name,price,currency,description,image,image_type,website_image_url from portal_products
+                       where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
                        and lower(name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
                 ).fetchone()
@@ -492,13 +546,18 @@ class DatabaseTools:
                 return {"ok": sent, "product": item["name"] if sent else None}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                 return {"ok": False, "error": "The website photo could not be sent."}
-        sent = await whatsapp_api.send_image_message(
-            context.peer_jid or context.caller_phone,
-            product["name"],
-            bytes(product["image"]),
-            product["image_type"],
-            context.connection_id,
-        )
+        try:
+            if product["image"]:
+                content, content_type = bytes(product["image"]), product["image_type"]
+            else:
+                content, content_type, _ = await public_get(product["website_image_url"], 5000000)
+                content_type = content_type.split(";")[0].lower()
+            if content_type not in ("image/jpeg", "image/png"):
+                raise ValueError("Unsupported product image")
+            caption = "\n\n".join(part for part in (product["name"], f"{product['currency']} {product['price']}" if product["price"] is not None else "", product["description"][:600]) if part)
+            sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+            sent = False
         return {"ok": sent, "product": product["name"] if sent else None}
 
     def _execute(self, name, arguments, context):
@@ -524,7 +583,7 @@ class DatabaseTools:
                         row["id"] = str(row["id"])
                 else:
                     rows = db.execute(
-                        """select name,sku,description,category,unit,price,currency,stock,status,image is not null as image_available
+                        """select name,sku,description,category,unit,price,currency,stock,status,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=%s and status='active'
                            and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                 @@ websearch_to_tsquery('simple',%s) or name ilike %s)
