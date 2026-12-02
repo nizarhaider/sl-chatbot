@@ -653,6 +653,7 @@ def create_bridge_app():
         lock = chat_locks.setdefault(key, asyncio.Lock())
         async with lock:
             history = await tools.message_history(connection_id, peer, message_id)
+            history_ms = (time.perf_counter() - started) * 1000 - references_ms
             contents = [{'role': item['role'], 'parts': [{'text': item['text']}]} for item in history]
             contents.append({'role': 'user', 'parts': [{'text': text[:4000]}]})
             model_started = time.perf_counter()
@@ -675,6 +676,7 @@ def create_bridge_app():
             except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as error:
                 logger.warning('WhatsApp text response failed after %.0f ms: %s', (time.perf_counter() - model_started) * 1000, type(error).__name__)
                 return {'reply': ''}
+            model_ms = (time.perf_counter() - model_started) * 1000
             if result.usage_metadata:
                 try:
                     await tools.record_text_usage(
@@ -696,7 +698,9 @@ def create_bridge_app():
                         reply += '\nSorry, I could not send the photo just now.'
                 except (httpx.HTTPError, ValueError):
                     return {'reply': ''}
-            logger.info('WhatsApp text reply ready in %.0f ms (references %.0f ms, model %.0f ms)', (time.perf_counter() - started) * 1000, references_ms, (time.perf_counter() - model_started) * 1000)
+            elapsed_ms = (time.perf_counter() - started) * 1000
+            if elapsed_ms > 10000:
+                logger.warning('Slow WhatsApp reply: total %.0f ms, references %.0f ms, history %.0f ms, model %.0f ms, remaining %.0f ms', elapsed_ms, references_ms, history_ms, model_ms, elapsed_ms - references_ms - history_ms - model_ms)
             return {'reply': reply}
 
     @app.websocket('/call')
