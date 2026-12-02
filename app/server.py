@@ -619,10 +619,23 @@ def create_bridge_app():
         if not isinstance(customer, str) or not re.fullmatch(r'[0-9a-f-]{36}', customer):
             raise HTTPException(status_code=400)
         try:
-            return {'count': await DatabaseTools().import_website(customer)}
+            website = body.get('website') or (await DatabaseTools().website_url(customer) if body.get('kind') != 'knowledge' else '')
+            if not isinstance(website, str) or len(website) > 800:
+                raise ValueError('Invalid website')
+            if body.get('kind') == 'knowledge':
+                from app.tools import connection, website_knowledge
+                content, count = await website_knowledge(website)
+                def save():
+                    with connection() as db:
+                        if db.execute('select count(*) as count from portal_documents where customer_id=%s', (customer,)).fetchone()['count'] >= 100:
+                            raise ValueError('Workspace document limit reached')
+                        db.execute('insert into portal_documents(customer_id,name,content,bytes,type) values(%s,%s,%s,%s,%s)', (customer, 'Website knowledge.md', content, len(content.encode()), 'md'))
+                await asyncio.to_thread(save)
+                return {'count': count}
+            return {'count': await DatabaseTools().import_website(customer, website)}
         except (ValueError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error) as error:
             logger.warning('Website import failed: %s', type(error).__name__)
-            raise HTTPException(status_code=400, detail='Could not import this website. Check that its WooCommerce catalogue is publicly accessible.') from error
+            raise HTTPException(status_code=400, detail='Could not import this website. Check that it is public and supports this import.') from error
 
     @app.post('/message')
     async def linked_message(request: Request):

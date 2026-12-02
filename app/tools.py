@@ -188,6 +188,63 @@ async def public_get(url, limit=2000000):
     raise ValueError("Too many redirects")
 
 
+class KnowledgePage(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.hidden = 0
+        self.text = []
+        self.links = []
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript", "svg"):
+            self.hidden += 1
+        if tag == "a":
+            self.links.append(dict(attrs).get("href", ""))
+        if tag in ("p", "li", "h1", "h2", "h3", "br"):
+            self.text.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript", "svg") and self.hidden:
+            self.hidden -= 1
+        if tag in ("p", "li", "h1", "h2", "h3"):
+            self.text.append("\n")
+
+    def handle_data(self, data):
+        if not self.hidden and data.strip():
+            self.text.append(data.strip() + " ")
+
+
+async def website_knowledge(website):
+    body, content_type, final = await public_get(website)
+    if "html" not in content_type.lower():
+        raise ValueError("Website must return HTML")
+    domain = (urlsplit(final).hostname or "").lower().removeprefix("www.")
+    page = KnowledgePage()
+    page.feed(body.decode("utf-8", errors="replace"))
+    links = []
+    for link in page.links:
+        url = urljoin(final, link).split("#")[0]
+        parsed = urlsplit(url)
+        if (parsed.hostname or "").lower().removeprefix("www.") == domain and re.search(r"privacy|polic|shipping|deliver|returns?|refund|terms|about|contact|faq", parsed.path, re.IGNORECASE) and url not in links and url != final:
+            links.append(url)
+    async def read(url):
+        try:
+            content, kind, resolved = await public_get(url)
+            if "html" not in kind.lower() or (urlsplit(resolved).hostname or "").lower().removeprefix("www.") != domain:
+                return ""
+            result = KnowledgePage()
+            result.feed(content.decode("utf-8", errors="replace"))
+            return "## " + resolved + "\n\n" + re.sub(r"\n\s*\n+", "\n\n", "".join(result.text)).strip()
+        except (ValueError, aiohttp.ClientError, TimeoutError, OSError):
+            return ""
+    sections = ["## " + final + "\n\n" + re.sub(r"\n\s*\n+", "\n\n", "".join(page.text)).strip()]
+    sections.extend(await asyncio.gather(*(read(url) for url in links[:8])))
+    content = "# Website knowledge\n\n" + "\n\n".join(section for section in sections if section)
+    if len(content.strip()) < 50:
+        raise ValueError("No readable website content")
+    return content[:500000], len([section for section in sections if section])
+
+
 class ProductData(HTMLParser):
     def __init__(self):
         super().__init__()
@@ -312,8 +369,7 @@ class DatabaseTools:
             logger.warning("Website lookup failed", exc_info=True)
         return None
 
-    async def import_website(self, customer_id):
-        website = await self.website_url(customer_id)
+    async def import_website(self, customer_id, website):
         domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
         if not domain:
             raise ValueError("Save a website address first.")
@@ -337,9 +393,7 @@ class DatabaseTools:
         def save():
             with connection() as db:
                 db.execute("select id from customers where id=%s for update", (customer_id,))
-                current = db.execute("select website_url from customers where id=%s", (customer_id,)).fetchone()
-                if not current or current["website_url"] != website:
-                    raise ValueError("Website changed during import. Please try again.")
+                db.execute("update customers set website_url=%s where id=%s", (website, customer_id))
                 ids = []
                 for p in products:
                     source_id = str(p["id"])
