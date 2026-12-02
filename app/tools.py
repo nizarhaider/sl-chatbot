@@ -838,6 +838,13 @@ class DatabaseTools:
                 row["id"] = str(row["id"])
                 row["appointment_at"] = row["appointment_at"].isoformat()
                 db.execute(
+                    """insert into portal_appointment_notifications(appointment_id,channel,destination)
+                       select %s,'email',unnest(emails) from portal_notification_settings where customer_id=%s and appointment_enabled
+                       union all select %s,'whatsapp',unnest(whatsapp_numbers) from portal_notification_settings where customer_id=%s and appointment_enabled
+                       on conflict do nothing""",
+                    (row["id"], customer_id, row["id"], customer_id),
+                )
+                db.execute(
                     "insert into portal_events(customer_id,agent_id,action,detail) values(%s,%s,'appointment.booked',%s)",
                     (customer_id, agent_id, f"{name_value} · {service}"),
                 )

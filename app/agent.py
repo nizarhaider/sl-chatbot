@@ -378,6 +378,21 @@ def build_pipeline(transport, config, context, state=call_state):
             task = asyncio.create_task(notify_order())
             state.archive_tasks.add(task)
             task.add_done_callback(state.archive_tasks.discard)
+        if params.function_name == "book_appointment" and result.get("ok"):
+            async def notify_appointment():
+                try:
+                    async with httpx.AsyncClient(timeout=30) as client:
+                        response = await client.post(
+                            "https://portal.serendibai.lk/api/appointment-notification",
+                            headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                            json={"appointment_id": result["appointment"]["id"]},
+                        )
+                        response.raise_for_status()
+                except httpx.HTTPError:
+                    logging.getLogger(__name__).exception("Appointment notification failed")
+            task = asyncio.create_task(notify_appointment())
+            state.archive_tasks.add(task)
+            task.add_done_callback(state.archive_tasks.discard)
         state.emit(context.call_id, "tool.result", {"name": params.function_name, "result": result})
         state.persist(context.call_id)
         await params.result_callback(result)

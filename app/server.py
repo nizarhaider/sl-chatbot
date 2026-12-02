@@ -588,6 +588,17 @@ def create_bridge_app():
                             json={'order_id': str(job['order_id'])},
                         )
                         response.raise_for_status()
+                    appointment = await query("""select appointment_id from portal_appointment_notifications
+                        where (status='pending' and next_attempt_at<=now())
+                           or (status='processing' and lease_until<now())
+                        order by next_attempt_at limit 1""")
+                    if appointment:
+                        response = await client.post(
+                            'https://portal.serendibai.lk/api/appointment-notification',
+                            headers={'Authorization': f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                            json={'appointment_id': str(appointment['appointment_id'])},
+                        )
+                        response.raise_for_status()
                 except (httpx.HTTPError, psycopg.Error, OSError):
                     logger.exception('Notification retry failed')
                 await asyncio.sleep(10)
