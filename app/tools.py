@@ -523,7 +523,7 @@ class DatabaseTools:
             return await self.send_product_image(arguments, context)
         try:
             result = await asyncio.to_thread(self._execute, name, arguments, context)
-            if name == "search_knowledge":
+            if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
                     item = await self.website_search(website, str(arguments.get("query", "")))
