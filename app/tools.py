@@ -30,6 +30,25 @@ logger = logging.getLogger(__name__)
 STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "end_call")
 
 
+def search_terms(query):
+    words = re.findall(r"[^\W_]+", query.casefold(), re.UNICODE)
+    stop = {"a", "an", "and", "are", "can", "could", "do", "for", "have", "i", "in", "is", "it", "me", "my", "of", "on", "please", "send", "the", "to", "what", "you", "your"}
+    return " OR ".join(([word for word in words if word not in stop] or words)[:12])
+
+
+def knowledge_excerpt(content, query):
+    words = search_terms(query).split(" OR ")
+    paragraphs = re.split(r"\n\s*\n", content)
+    scored = []
+    for index, paragraph in enumerate(paragraphs):
+        lower = paragraph.casefold()
+        score = sum(bool(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", lower)) for word in words)
+        if score:
+            scored.append((score, index))
+    selected = sorted(scored, key=lambda item: (-item[0], item[1]))[:3]
+    return "\n\n...\n\n".join("\n\n".join(paragraphs[max(0, index-1):index+3])[:3000] for _, index in selected)
+
+
 def connection():
     return psycopg.connect(
         os.environ["DATABASE_URL"], row_factory=dict_row, connect_timeout=10
@@ -409,7 +428,7 @@ class DatabaseTools:
 
     async def text_reply_data(self, connection_id, query):
         def load():
-            terms = " OR ".join(query.strip().split()[:12])
+            terms = search_terms(query)
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
@@ -423,7 +442,7 @@ class DatabaseTools:
                     return None
                 references = db.execute(
                     """with knowledge as (
-                           select id,name,ts_headline('simple',content,websearch_to_tsquery('simple',%s),'MaxWords=100, MinWords=25, MaxFragments=3, FragmentDelimiter= ... ') as content,
+                           select id,name,left(content,100000) as content,
                                   ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
                            from portal_documents where customer_id=%s
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
@@ -437,8 +456,10 @@ class DatabaseTools:
                        )
                        select coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name,'content',content) order by rank desc) from knowledge),'[]'::jsonb) as knowledge,
                               coalesce((select jsonb_agg(to_jsonb(products)) from products),'[]'::jsonb) as products""",
-                    (terms, terms, link["customer_id"], terms, like, link["customer_id"], terms, like),
+                    (terms, link["customer_id"], terms, like, link["customer_id"], terms, like),
                 ).fetchone()
+                for document in references["knowledge"]:
+                    document["content"] = knowledge_excerpt(document["content"], query)
                 return link, references
 
         return await asyncio.to_thread(load)
@@ -567,7 +588,7 @@ class DatabaseTools:
         with connection() as db:
             if name in ("search_knowledge", "search_products"):
                 query = str(arguments.get("query", ""))[:500]
-                terms = " OR ".join(query.strip().split()[:12])
+                terms = search_terms(query)
                 like = "%" + query.replace("%", "").replace("_", "") + "%"
                 if name == "search_knowledge":
                     rows = db.execute(
