@@ -682,6 +682,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if inserted.RowsAffected() == 0 || event.Info.IsFromMe {
 		return
 	}
+	started := time.Now()
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
 		return
 	}
@@ -703,6 +704,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		return
 	}
 	defer response.Body.Close()
+	if elapsed := time.Since(started); elapsed > 10*time.Second {
+		log.Printf("slow WhatsApp reply request for connection %s: %v", id, elapsed)
+	}
 	var result struct {
 		Reply string `json:"reply"`
 	}
