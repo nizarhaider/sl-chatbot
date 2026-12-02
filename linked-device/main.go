@@ -412,8 +412,8 @@ func main() {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
-		var b struct{ Connection, Phone, Text string }
-		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,15}$`).MatchString(b.Phone) || len(b.Text) == 0 || len(b.Text) > 4000 {
+		var b struct{ Connection, Phone, Peer, Text string }
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 8192)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || (!regexp.MustCompile(`^\d{10,15}$`).MatchString(b.Phone) && !regexp.MustCompile(`^\d{10,20}@(lid|s\.whatsapp\.net)$`).MatchString(b.Peer)) || len(b.Text) == 0 || len(b.Text) > 4000 {
 			http.Error(w, "Invalid request", http.StatusBadRequest)
 			return
 		}
@@ -426,7 +426,11 @@ func main() {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
 		defer cancel()
-		_, err := session.client.SendMessage(ctx, types.NewJID(b.Phone, types.DefaultUserServer), &waE2E.Message{Conversation: proto.String(b.Text)})
+		jid := types.NewJID(b.Phone, types.DefaultUserServer)
+		if regexp.MustCompile(`^\d{10,20}@(lid|s\.whatsapp\.net)$`).MatchString(b.Peer) {
+			jid, _ = types.ParseJID(b.Peer)
+		}
+		_, err := session.client.SendMessage(ctx, jid, &waE2E.Message{Conversation: proto.String(b.Text)})
 		if err != nil {
 			http.Error(w, "Unable to send message", http.StatusBadGateway)
 			return

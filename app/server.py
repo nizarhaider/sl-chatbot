@@ -673,7 +673,7 @@ def create_bridge_app():
                     )
                 except (OSError, TypeError, ValueError, RuntimeError, psycopg.Error) as error:
                     logger.warning('WhatsApp token usage could not be saved: %s', type(error).__name__)
-            if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (any(p['name'] == product_photo and p['image_available'] for p in references['products']) or (references.get('website', {}).get('name') == product_photo and references['website'].get('image_url'))):
+            if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (any(p['name'] == product_photo and p['image_available'] for p in references['products']) or any(p.get('name') == product_photo and p.get('image_url') for p in references.get('website', {}).get('products', [references.get('website', {})]))):
                 try:
                     async with httpx.AsyncClient(timeout=5) as client:
                         status = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
@@ -718,7 +718,6 @@ def create_bridge_app():
             ready.set()
             config = DatabaseTools.format_agent_config(row, context)
             config['caller_number'] = socket.query_params.get('phone', '')[:25]
-            config['enabled_tools'] = [t for t in config['enabled_tools'] if t != 'send_whatsapp_message']
             transport = FastAPIWebsocketTransport(socket, FastAPIWebsocketParams(
                 audio_in_enabled=True, audio_out_enabled=True, serializer=LinkedAudioSerializer(),
                 allowed_origins=[], audio_out_10ms_chunks=2,

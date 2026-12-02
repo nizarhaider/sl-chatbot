@@ -226,12 +226,27 @@ class DatabaseTools:
         try:
             url = ""
             try:
-                store_url = urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"search": query[:200], "per_page": 3})
-                body, content_type, final_store = await public_get(store_url)
-                if (urlsplit(final_store).hostname or "").lower().removeprefix("www.") == domain and "json" in content_type:
+                async def store_search(term):
+                    store_url = urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"search": term, "per_page": 20})
+                    body, content_type, final_store = await public_get(store_url)
+                    if (urlsplit(final_store).hostname or "").lower().removeprefix("www.") != domain or "json" not in content_type:
+                        return []
                     products = json.loads(body)
-                    if isinstance(products, list) and products:
-                        url = str(products[0].get("permalink", ""))
+                    return products if isinstance(products, list) else []
+
+                products = await store_search(query[:200])
+                broad = not products and len(query.split()) > 1
+                if broad:
+                    products = await store_search(query.split()[-1])
+                if products:
+                    items = []
+                    for product in products:
+                        prices = product.get("prices") or {}
+                        minor = int(prices.get("currency_minor_unit", 2))
+                        value = prices.get("price")
+                        images = product.get("images") or []
+                        items.append({"name": html.unescape(product.get("name", "")), "description": html.unescape(re.sub(r"<[^>]*>", " ", product.get("description", "")))[:1000], "price": str(int(value) / 10 ** minor) if value not in (None, "") else "", "currency": prices.get("currency_code", ""), "url": product.get("permalink", ""), "image_url": images[0].get("src", "") if images else "", "in_stock": product.get("is_in_stock")})
+                    return {"products": items, "broader_search": broad}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError):
                 pass
             if not url:
@@ -412,18 +427,23 @@ class DatabaseTools:
             return {"ok": True}
         if name == "send_whatsapp_message":
             message = str(arguments.get("message", ""))[:4000]
-            message_id = await whatsapp_api.send_text_message(context.caller_phone, message)
+            if context.connection_id:
+                sent = await whatsapp_api.send_linked_text(context.connection_id, context.peer_jid, message)
+                message_id = None
+            else:
+                message_id = await whatsapp_api.send_text_message(context.caller_phone, message)
+                sent = bool(message_id)
             await self.record_message(
                 context.customer_id,
                 context.agent_id,
                 context.connection_id or None,
                 context.caller_phone,
                 message,
-                "sent" if message_id else "failed",
+                "sent" if sent else "failed",
                 message_id,
-                source="cloud_api",
+                source="linked_device" if context.connection_id else "cloud_api",
             )
-            return {"ok": bool(message_id)}
+            return {"ok": sent}
         if name == "send_product_image":
             return await self.send_product_image(arguments, context)
         try:
@@ -458,6 +478,8 @@ class DatabaseTools:
         if not product:
             website = await self.website_url(context.customer_id)
             item = await self.website_search(website, product_name) if website else None
+            if item and "products" in item:
+                item = next((p for p in item["products"] if p.get("name", "").casefold() == product_name.casefold()), None)
             if not item or item.get("name", "").casefold() != product_name.casefold() or not item.get("image_url"):
                 return {"ok": False, "error": "No photo is available for that exact product."}
             try:
@@ -466,12 +488,12 @@ class DatabaseTools:
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
                 caption = "\n\n".join(part for part in (item["name"], f"{item['currency']} {item['price']}".strip() if item["price"] else "", item["description"][:600], item["url"]) if part)
-                sent = await whatsapp_api.send_image_message(context.caller_phone, caption, content, content_type, context.connection_id)
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                 return {"ok": False, "error": "The website photo could not be sent."}
         sent = await whatsapp_api.send_image_message(
-            context.caller_phone,
+            context.peer_jid or context.caller_phone,
             product["name"],
             bytes(product["image"]),
             product["image_type"],
@@ -490,7 +512,7 @@ class DatabaseTools:
                 like = "%" + query.replace("%", "").replace("_", "") + "%"
                 if name == "search_knowledge":
                     rows = db.execute(
-                        """select id,name,left(content,18000) as content
+                        """select id,name,left(content,100000) as content
                            from portal_documents where customer_id=%s
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s)
                                 or name ilike %s)
@@ -771,6 +793,22 @@ class WhatsAppAPI:
         except httpx.HTTPError:
             logger.exception("WhatsApp message failed")
             return None
+
+    async def send_linked_text(self, connection_id, peer, body):
+        if not re.fullmatch(r"\d{10,20}@(lid|s\.whatsapp\.net)", peer) or not body.strip():
+            return False
+        try:
+            async with httpx.AsyncClient(timeout=HTTP_TIMEOUT) as client:
+                response = await client.post(
+                    f"{os.environ.get('LINKED_SERVICE_URL', 'https://linked.serendibai.lk').rstrip('/')}/send-text",
+                    headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                    json={"connection": connection_id, "peer": peer, "text": body},
+                )
+                response.raise_for_status()
+                return True
+        except httpx.HTTPError:
+            logger.exception("Linked WhatsApp message failed")
+            return False
 
     async def send_image_message(self, phone, caption, content, content_type, connection_id=""):
         recipient = phone if connection_id and re.fullmatch(r"\d{10,20}@(lid|s\.whatsapp\.net)", phone) else normalize_phone_number(phone)
