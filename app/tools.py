@@ -10,6 +10,7 @@ import socket
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
+from threading import Lock
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
@@ -20,6 +21,7 @@ from google import genai
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from psycopg_pool import ConnectionPool
 
 from app.config import (
     GRAPH_API_VERSION,
@@ -29,6 +31,8 @@ from app.config import (
 
 logger = logging.getLogger(__name__)
 STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "end_call")
+_pool = None
+_pool_lock = Lock()
 
 
 def search_terms(query):
@@ -47,20 +51,38 @@ def knowledge_excerpt(content, query):
         if score:
             scored.append((score, index))
     selected = sorted(scored, key=lambda item: (-item[0], item[1]))[:3]
-    return "\n\n...\n\n".join("\n\n".join(paragraphs[max(0, index-1):index+3])[:3000] for _, index in selected)
+    return "\n\n...\n\n".join("\n\n".join(paragraphs[max(0, index-1):index+3])[:1800] for _, index in selected)
 
 
 def connection():
-    return psycopg.connect(
-        os.environ["DATABASE_URL"], row_factory=dict_row, connect_timeout=10
-    )
+    global _pool
+    if _pool is None:
+        with _pool_lock:
+            if _pool is None:
+                _pool = ConnectionPool(
+                    conninfo=os.environ["DATABASE_URL"],
+                    min_size=1,
+                    max_size=8,
+                    timeout=10,
+                    kwargs={"row_factory": dict_row, "connect_timeout": 10},
+                    open=False,
+                )
+                _pool.open(wait=True, timeout=10)
+    return _pool.connection()
+
+
+def close_pool():
+    global _pool
+    if _pool:
+        _pool.close()
+        _pool = None
 
 
 def agent_ids():
     return os.environ["VOICE_AGENT_ID"], os.environ["VOICE_CUSTOMER_ID"]
 
 
-@dataclass(frozen=True)
+@dataclass
 class CallContext:
     call_id: str
     caller_phone: str
@@ -69,6 +91,8 @@ class CallContext:
     outbound: bool = False
     connection_id: str = ""
     peer_jid: str = ""
+    order_confirmation_pending: bool = False
+    order_confirmation_confirmed: bool = False
 
 
 VOICE_TOOLS = [
@@ -105,11 +129,13 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "create_order",
-        "Create an order only after confirming the customer's name, phone number, items, quantities and any delivery details.",
+        "Create an order only after the caller clearly confirms the final order summary.",
         {
             "customer_name": {"type": "string"},
-            "customer_phone": {"type": "string", "description": "Phone number read back and confirmed by the customer."},
-            "phone_confirmed": {"type": "boolean", "description": "True only after the customer confirms the phone number."},
+            "customer_name_confirmed": {"type": "boolean", "description": "True only after the caller confirms the exact name they gave."},
+            "customer_phone": {"type": "string", "description": "Use the current caller number after a clear yes; otherwise use the alternative number they gave."},
+            "phone_confirmed": {"type": "boolean", "description": "True only after a clear confirmation to use the current number or the alternative number read back once."},
+            "items_confirmed": {"type": "boolean", "description": "True only after the caller confirms all item names, quantities, and listed options."},
             "items": {
                 "type": "array",
                 "items": {
@@ -123,10 +149,13 @@ VOICE_TOOLS = [
                 },
             },
             "delivery_address": {"type": "string"},
-            "payment_method": {"type": "string", "description": "Exact name of a payment method configured for this workspace."},
+            "delivery_address_confirmed": {"type": "boolean", "description": "True only after the caller confirms the address exactly as heard."},
+            "payment_method": {"type": "string", "description": "Exact name of a method listed in Payments settings and explicitly selected by the caller."},
+            "payment_method_confirmed": {"type": "boolean", "description": "True only after the caller selects or confirms this configured payment method."},
+            "order_confirmed": {"type": "boolean", "description": "True only after the caller says yes to the final order summary."},
             "notes": {"type": "string"},
         },
-        ["customer_name", "customer_phone", "phone_confirmed", "items", "payment_method"],
+        ["customer_name", "customer_name_confirmed", "customer_phone", "phone_confirmed", "items", "items_confirmed", "delivery_address", "delivery_address_confirmed", "payment_method", "payment_method_confirmed", "order_confirmed"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -609,7 +638,7 @@ class DatabaseTools:
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
+                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
                        from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                        join customers c on c.id=l.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
@@ -652,7 +681,7 @@ class DatabaseTools:
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
-                              a.greeting,a.persona,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
+                              a.greeting,a.persona,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
                        from portal_agents a join customers c on c.id=a.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
@@ -667,7 +696,8 @@ class DatabaseTools:
     @staticmethod
     def format_agent_config(row, context=None):
         config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "persona", "system_prompt", "max_calls", "bank_transfer_details", "payment_methods")}
-        config["payment_methods"] = config["payment_methods"] or ([{"name": "Bank transfer", "details": config["bank_transfer_details"]}] if config["bank_transfer_details"] else [{"name": "Cash on delivery", "details": ""}])
+        if config["payment_methods"] is None:
+            config["payment_methods"] = [{"name": "Cash on delivery", "details": ""}]
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":
             config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
@@ -784,6 +814,7 @@ class DatabaseTools:
                     ).fetchall()
                     for row in rows:
                         row["id"] = str(row["id"])
+                        row["content"] = knowledge_excerpt(row["content"], query)
                 else:
                     rows = db.execute(
                         """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
@@ -886,7 +917,12 @@ class DatabaseTools:
                 if (
                     not customer
                     or not phone
+                    or arguments.get("customer_name_confirmed") is not True
                     or arguments.get("phone_confirmed") is not True
+                    or arguments.get("items_confirmed") is not True
+                    or arguments.get("delivery_address_confirmed") is not True
+                    or arguments.get("payment_method_confirmed") is not True
+                    or arguments.get("order_confirmed") is not True
                     or not selected_method
                     or not items
                     or any(
@@ -896,10 +932,24 @@ class DatabaseTools:
                 ):
                     return {
                         "ok": False,
-                        "error": "Confirm the customer name and phone, item quantities, and payment method.",
+                        "error": "Confirm the exact customer name, phone, catalogue items, delivery address, configured payment method, and final order summary before placing the order.",
                     }
+                if any(item["size"] for item in items):
+                    return {"ok": False, "error": "The catalogue does not list selectable sizes. Do not place the order with an unverified size; offer a team follow-up instead."}
                 if "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
                     return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
+                products = db.execute(
+                    """select name,stock,website_in_stock from portal_products
+                       where customer_id=%s and status='active' and name=any(%s)""",
+                    (customer_id, [item["name"] for item in items]),
+                ).fetchall()
+                products_by_name = {product["name"]: product for product in products}
+                for item in items:
+                    product = products_by_name.get(item["name"])
+                    if not product:
+                        return {"ok": False, "error": "That exact product is not in the active catalogue. Tell the caller you cannot confirm it and offer a team follow-up."}
+                    if product["website_in_stock"] is False or product["stock"] is not None and product["stock"] < item["quantity"]:
+                        return {"ok": False, "error": "The catalogue does not confirm enough stock. Tell the caller you cannot confirm availability and offer a team follow-up."}
                 row = db.execute(
                     """insert into portal_orders
                        (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,payment_method,notes)

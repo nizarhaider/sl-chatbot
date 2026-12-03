@@ -50,7 +50,12 @@ from app.config import (
     OUTPUT_SAMPLE_RATE,
     RECORDING_SAMPLE_RATE,
 )
-from app.prompts import opening_greeting, system_prompt
+from app.prompts import (
+    is_explicit_confirmation,
+    is_order_confirmation_question,
+    opening_greeting,
+    system_prompt,
+)
 from app.store import call_state
 from app.tools import VOICE_TOOLS, DatabaseTools
 
@@ -345,7 +350,10 @@ def build_pipeline(transport, config, context, state=call_state):
 
         pending = asyncio.create_task(waiting_update()) if params.function_name in ("search_products", "search_knowledge", "send_product_image", "send_whatsapp_message") else None
         try:
-            result = await DatabaseTools().execute(params.function_name, params.arguments, context)
+            if params.function_name == "create_order" and not context.order_confirmation_confirmed:
+                result = {"ok": False, "error": "Read the complete order summary, ask whether to place it, and wait for a clear yes before trying again."}
+            else:
+                result = await DatabaseTools().execute(params.function_name, params.arguments, context)
         finally:
             if pending:
                 pending.cancel()
@@ -407,10 +415,18 @@ def build_pipeline(transport, config, context, state=call_state):
     @user.event_handler("on_user_turn_message_added")
     async def caller_turn(aggregator, message):
         state.transcript(context.call_id, "caller", message.content or "")
+        context.order_confirmation_confirmed = (
+            context.order_confirmation_pending
+            and is_explicit_confirmation(message.content or "")
+        )
+        context.order_confirmation_pending = False
 
     @assistant.event_handler("on_assistant_turn_stopped")
     async def agent_turn(aggregator, message):
         state.transcript(context.call_id, "assistant", message.content or "")
+        if is_order_confirmation_question(message.content or ""):
+            context.order_confirmation_pending = True
+            context.order_confirmation_confirmed = False
 
     @worker.event_handler("on_pipeline_error")
     async def failed(worker, frame):

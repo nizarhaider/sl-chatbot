@@ -36,9 +36,15 @@ load_dotenv()
 
 from app.agent import prewarm, run_agent
 from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
-from app.prompts import shared_persona
+from app.prompts import (
+    ORDER_SAFETY,
+    is_explicit_confirmation,
+    is_order_confirmation_question,
+    payment_policy,
+    shared_persona,
+)
 from app.store import call_state
-from app.tools import CallContext, DatabaseTools, connection, whatsapp_api
+from app.tools import CallContext, DatabaseTools, close_pool, connection, whatsapp_api
 
 logger = logging.getLogger(__name__)
 chat_locks = {}
@@ -440,6 +446,7 @@ async def lifespan(app):
             await asyncio.gather(startup, *([retries] if retries else []), return_exceptions=True)
             await app.state.calls.close()
             await call_state.close()
+            close_pool()
 
 
 def create_app():
@@ -613,6 +620,7 @@ def create_bridge_app():
             await retries
         await app.state.chat_client.aio.aclose()
         await call_state.close()
+        close_pool()
 
     app = FastAPI(lifespan=bridge_lifespan)
     active_connections = set()
@@ -666,14 +674,15 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is unavailable, say so briefly. Do not claim stock or variant availability unless reference data confirms it. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         if body.get('image_attached') == 'true':
             instructions.append('The customer attached a photo, but you cannot view it. Do not identify the image or claim its availability. Ask the customer for the product name or a link.')
         can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
         if can_order:
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
-            methods = link.get('payment_methods') or ([{'name':'Bank transfer','details':link['bank_transfer_details']}] if link.get('bank_transfer_details') else [{'name':'Cash on delivery','details':''}])
-            instructions.append('For an order, collect the customer name, read their phone number back and get confirmation, exact product names, quantities, sizes or colours, and delivery details. Offer only these configured payment methods and share their instructions exactly:\n' + '\n'.join(f"- {item['name']}: {item.get('details') or 'No additional instructions'}" for item in methods) + '\nAsk the customer to confirm the complete order, method, and its instructions. Only after a clear affirmative confirmation, include order with confirmed=true and these exact details. Otherwise omit order. Never say the order was placed; the system confirms it after saving.')
+            methods = link.get('payment_methods')
+            instructions.append(payment_policy(methods))
+            instructions.append('For an order, collect and confirm the exact name, phone, catalogue items, quantity, listed options and address. Offer only the Payments settings options. Present the full order summary and ask whether to place it; wait for the next message and a clear yes with no changes. Do not read the current caller number aloud or repeat it in the final summary. Only create an order when the immediately preceding assistant message asked for final confirmation and this message is a clear affirmative. Otherwise omit order. Never say it was placed; the system confirms after saving.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -718,16 +727,17 @@ def create_bridge_app():
                 address = str(order.get('delivery_address') or '').strip()
                 notes = str(order.get('notes') or '').strip()
                 payment_method = order.get('payment_method')
-                methods = link.get('payment_methods') or ([{'name':'Bank transfer','details':link['bank_transfer_details']}] if link.get('bank_transfer_details') else [{'name':'Cash on delivery','details':''}])
-                confirmed = bool(re.fullmatch(r'\s*(?:yes(?:\s+please)?|yeah(?:\s+please)?|yep|correct|confirm(?:\s+it)?|confirmed|ok(?:ay)?(?:\s+please)?|go\s+ahead|ඔව්|හරි|ஆம்|சரி)[.!\s]*', text, re.IGNORECASE))
-                valid = confirmed and (not address or address.casefold() in previous.casefold()) and (not notes or notes.casefold() in previous.casefold()) and name and name.casefold() in previous.casefold() and len(phone) >= 9 and phone[-9:] in digits and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity'), int) and not isinstance(item['quantity'], bool) and 1 <= item['quantity'] <= 999 and re.search(r'(?<!\d)' + str(item['quantity']) + r'(?!\d)', previous) for item in items)
+                methods = link.get('payment_methods')
+                confirmed = is_explicit_confirmation(text)
+                awaiting_confirmation = is_order_confirmation_question(previous)
+                valid = confirmed and awaiting_confirmation and address and address.casefold() in previous.casefold() and (not notes or notes.casefold() in previous.casefold()) and name and name.casefold() in previous.casefold() and len(phone) >= 9 and phone[-9:] in digits and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity'), int) and not isinstance(item.get('quantity'), bool) and 1 <= item.get('quantity') <= 999 and re.search(r'(?<!\d)' + str(item['quantity']) + r'(?!\d)', previous) for item in items)
                 payment_text = previous.casefold()
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 payment_confirmed = bool(configured and configured['name'].casefold() in payment_text and (not configured.get('details') or re.sub(r'\s+', ' ', configured['details'].casefold()) in re.sub(r'\s+', ' ', payment_text)))
                 valid = valid and payment_confirmed and all(not item.get('size') or str(item['size']).casefold() in payment_text for item in items)
                 if valid:
                     context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone='', agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
-                    order['phone_confirmed'] = True
+                    order.update(customer_name_confirmed=True, phone_confirmed=True, items_confirmed=True, delivery_address_confirmed=True, payment_method_confirmed=True, order_confirmed=True)
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
                         reply = 'உங்கள் ஆர்டர் பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order has been placed.'
@@ -790,7 +800,7 @@ def create_bridge_app():
         row = await query("""select a.id,a.customer_id,a.name,a.company_name,a.languages,a.tools,a.max_calls,
             a.version,c.portal_tools,a.greeting,a.persona,a.system_prompt,
             coalesce(s.bank_transfer_details,'') as bank_transfer_details,
-            coalesce(s.payment_methods,'[]'::jsonb) as payment_methods from portal_whatsapp_links l
+            coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods from portal_whatsapp_links l
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
             join customers c on c.id=a.customer_id
             left join portal_notification_settings s on s.customer_id=c.id
