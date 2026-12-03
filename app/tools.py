@@ -820,7 +820,7 @@ class DatabaseTools:
                         rows = db.execute(
                             """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
                                from portal_products where customer_id=%s and status='active'
-                               order by updated_at desc limit 20""",
+                               order by updated_at desc""",
                             (customer_id,),
                         ).fetchall()
                     else:
