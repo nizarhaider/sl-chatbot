@@ -827,7 +827,7 @@ def create_bridge_app():
                     order.update(customer_name=name, customer_phone=order.get('customer_phone') or caller_phone, phone_confirmed=bool(phone), order_confirmed=True)
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
-                        reply = 'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order request has been recorded.'
+                        reply = 'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு விரைவில் உங்களைத் தொடர்புகொள்ளும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා. අපගේ කණ්ඩායම ඉක්මනින් ඔබව සම්බන්ධ කරගනී.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order request has been recorded. Our team will get in touch with you soon.'
                         if placed.get('order', {}).get('created'):
                             async def notify_order():
                                 try:
