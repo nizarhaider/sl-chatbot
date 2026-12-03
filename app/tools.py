@@ -707,7 +707,7 @@ class DatabaseTools:
                 ).fetchall()
         try:
             return list(reversed(await asyncio.to_thread(load)))
-        except psycopg.Error:
+        except (psycopg.Error, TimeoutError, OSError):
             logger.exception("Could not load recent WhatsApp chat")
             return None
 
