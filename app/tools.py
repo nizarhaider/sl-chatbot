@@ -91,8 +91,6 @@ class CallContext:
     outbound: bool = False
     connection_id: str = ""
     peer_jid: str = ""
-    order_confirmation_pending: bool = False
-    order_confirmation_confirmed: bool = False
 
 
 VOICE_TOOLS = [
@@ -146,7 +144,7 @@ VOICE_TOOLS = [
                     "required": ["name"],
                 },
             },
-            "order_confirmed": {"type": "boolean", "description": "True only after the caller says yes to the final order summary."},
+            "order_confirmed": {"type": "boolean", "description": "True only when the caller confirms after the final order summary."},
             "delivery_address": {"type": "string"},
             "payment_method": {"type": "string"},
             "notes": {"type": "string"},

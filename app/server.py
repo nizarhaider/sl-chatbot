@@ -38,8 +38,6 @@ from app.agent import prewarm, run_agent
 from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
 from app.prompts import (
     ORDER_SAFETY,
-    is_explicit_confirmation,
-    is_order_confirmation_question,
     payment_policy,
     shared_persona,
 )
@@ -682,7 +680,7 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            instructions.append('For an order, identify an active catalogue product and use quantity one if none is given. Ask once whether to use the WhatsApp caller number; if unavailable, ask for a number. Size, colour, address, payment choice, name, and other details are optional and must not block recording the request. Summarize the product and whether the caller number will be used, then ask whether to place the request. Any clear positive answer counts; corrections or a no do not. Only create an order when the immediately preceding assistant message asked for final confirmation and this message is positive. Never say it was recorded before saving.')
+            instructions.append('For an order, identify an active catalogue product and use quantity one if none is given. Ask once whether to use the WhatsApp caller number; if unavailable, ask for a number. Size, colour, address, payment choice, name, and other details are optional and must not block recording the request. Summarize the product and phone choice, ask once whether to proceed, and understand the reply from context. Proceed if the customer confirms; do not proceed if they decline. Do not require a particular phrase. Never say it was recorded before saving.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -725,9 +723,7 @@ def create_bridge_app():
                 items = order.get('items') or []
                 payment_method = order.get('payment_method')
                 methods = link.get('payment_methods')
-                confirmed = is_explicit_confirmation(text)
-                awaiting_confirmation = is_order_confirmation_question(previous)
-                valid = confirmed and awaiting_confirmation and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
+                valid = order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 valid = valid and (not payment_method or bool(configured))
                 if valid:
