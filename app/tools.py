@@ -129,6 +129,29 @@ def optimize_whatsapp_image(content, content_type):
         return content, content_type
 
 
+def product_share_caption(name, price, currency, description, url):
+    options = []
+    details = []
+    for raw_line in html.unescape(re.sub(r"<[^>]*>", " ", str(description or ""))).splitlines():
+        line = re.sub(r"\s+", " ", raw_line).strip(" •-\t")
+        if not line or line.casefold() == str(name).casefold() or re.search(r"\b(model|mode size|worn by|wears|wearing|height)\b", line, re.IGNORECASE):
+            continue
+        if line.casefold().startswith("website options"):
+            options.extend(part.strip() for part in line.split(":", 1)[-1].split(";") if part.strip())
+            continue
+        if re.match(r"^[\w /-]{1,30}:\s*.+$", line):
+            options.append(line)
+            continue
+        details.append(line)
+    try:
+        formatted_price = f"{float(price):,.2f}".rstrip("0").rstrip(".") if price not in (None, "") else ""
+    except (TypeError, ValueError):
+        formatted_price = str(price or "").strip()
+    summary = ", ".join(details[:2])[:180]
+    option_text = "; ".join(dict.fromkeys(options[:4]))
+    return "\n\n".join(part for part in (str(name).strip(), f"{currency} {formatted_price}".strip() if formatted_price else "", summary, f"Options: {option_text}" if option_text else "", url) if part)
+
+
 @dataclass
 class CallContext:
     call_id: str
@@ -722,7 +745,9 @@ class DatabaseTools:
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
-                              a.greeting,a.persona,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
+                              a.greeting,a.persona,a.system_prompt,
+                              coalesce((select array_agg(distinct p.category order by p.category) from portal_products p where p.customer_id=a.customer_id and p.status='active'),'{}') as product_categories,
+                              coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
                        from portal_agents a join customers c on c.id=a.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
@@ -737,6 +762,7 @@ class DatabaseTools:
     @staticmethod
     def format_agent_config(row, context=None):
         config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "persona", "system_prompt", "max_calls", "bank_transfer_details", "payment_methods")}
+        config["product_categories"] = row.get("product_categories") or []
         if config["payment_methods"] is None:
             config["payment_methods"] = [{"name": "Cash on delivery", "details": ""}]
         config["enabled_tools"] = [*STANDARD_TOOLS]
@@ -819,7 +845,7 @@ class DatabaseTools:
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
                 product_url = verified_product_url(website, item.get("url"))
-                caption = "\n\n".join(part for part in (item["name"], f"{item['currency']} {item['price']}".strip() if item["price"] else "", item["description"][:600], product_url) if part)
+                caption = product_share_caption(item["name"], item["price"], item["currency"], item["description"], product_url)
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
@@ -843,7 +869,7 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = "\n\n".join(part for part in (product["name"], f"{product['currency']} {product['price']}" if product["price"] is not None else "", product["description"][:600], product_url) if part)
+            caption = product_share_caption(product["name"], product["price"], product["currency"], product["description"], product_url)
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False

@@ -724,7 +724,7 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         if body.get('image_attached') == 'true':
             instructions.append('The customer attached a photo, but you cannot view it. Do not identify the image or claim its availability. Ask the customer for the product name or a link.')
         can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
@@ -846,6 +846,7 @@ def create_bridge_app():
             return
         row = await query("""select a.id,a.customer_id,a.name,a.company_name,a.languages,a.tools,a.max_calls,
             a.version,c.portal_tools,a.greeting,a.persona,a.system_prompt,
+            coalesce((select array_agg(distinct p.category order by p.category) from portal_products p where p.customer_id=a.customer_id and p.status='active'),'{}') as product_categories,
             coalesce(s.bank_transfer_details,'') as bank_transfer_details,
             coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods from portal_whatsapp_links l
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
