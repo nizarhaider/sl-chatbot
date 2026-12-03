@@ -735,7 +735,19 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        recent = await tools.recent_product(link['customer_id'], '\n'.join(item['text'] for item in history[-6:]) + '\n' + text)
+        if recent and not any(p['name'] == recent['name'] for p in references['products']):
+            references['products'].insert(0, recent)
+        products = references['products']
+        selected = [p for p in products if recent and p['name'] == recent['name']]
+        if not selected and len(products) == 1:
+            selected = products
+        for product in products:
+            if product.get('website_id'):
+                product['stock'] = product['website_in_stock'] = None
+                product['variant_stock'] = None
+        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id')))
+        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Confirm a variant only when its matching variant_stock entry is explicitly in stock; if missing or unknown, say availability cannot be confirmed. Do not rely on earlier chat claims about stock. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         image_parts = []
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')

@@ -728,6 +728,49 @@ class DatabaseTools:
 
         return await asyncio.to_thread(load)
 
+    async def live_product_stock(self, website, product):
+        product["website_in_stock"] = None
+        product["stock"] = None
+        product["variant_stock"] = None
+        if not website or not str(product.get("website_id") or "").isdigit():
+            return
+        domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
+
+        async def fetch(product_id):
+            body, kind, final = await public_get(urljoin(website, f"/wp-json/wc/store/v1/products/{product_id}"))
+            if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in kind.lower():
+                raise ValueError("Invalid product response")
+            data = json.loads(body)
+            if not isinstance(data, dict) or str(data.get("id")) != str(product_id):
+                raise ValueError("Invalid product response")
+            return data
+
+        try:
+            current = await fetch(product["website_id"])
+            if isinstance(current.get("is_in_stock"), bool):
+                product["website_in_stock"] = current["is_in_stock"]
+            if current.get("type") == "variable":
+                variants = current.get("variations")
+                if not isinstance(variants, list) or not variants or len(variants) > 50:
+                    return
+                details = await asyncio.gather(*(fetch(v["id"]) for v in variants))
+                product["variant_stock"] = [
+                    {"options": v.get("attributes"), "in_stock": d.get("is_in_stock") if isinstance(d.get("is_in_stock"), bool) else None}
+                    for v, d in zip(variants, details)
+                ]
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError, KeyError):
+            logger.warning("Live product stock lookup failed")
+
+    async def recent_product(self, customer_id, history):
+        def load():
+            with connection() as db:
+                return db.execute(
+                    """select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_id,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                       from portal_products where customer_id=%s and status='active' and length(name)>3 and position(lower(name) in lower(%s))>0 order by length(name) desc limit 1""",
+                    (customer_id, history),
+                ).fetchone()
+        return await asyncio.to_thread(load)
+
     async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():
             terms = search_terms(query)
@@ -749,7 +792,7 @@ class DatabaseTools:
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
-                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_id,website_in_stock,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
