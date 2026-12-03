@@ -1067,7 +1067,7 @@ class DatabaseTools:
                        (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,payment_method,notes)
                        values(%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        on conflict(customer_id,call_id) do update set
-                       customer_phone=excluded.customer_phone,customer_name=excluded.customer_name,
+                       customer_phone=excluded.customer_phone,customer_name=coalesce(nullif(excluded.customer_name,''),portal_orders.customer_name),
                        items=excluded.items,delivery_address=excluded.delivery_address,
                        payment_method=excluded.payment_method,
                        notes=excluded.notes,updated_at=now()
