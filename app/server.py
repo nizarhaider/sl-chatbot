@@ -672,7 +672,9 @@ def create_bridge_app():
         can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
         if can_order:
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
-            instructions.append('For an order, collect and repeat the customer name, phone number, exact product names, quantities, and delivery details. Ask the customer to confirm the complete order. Only after a clear affirmative confirmation, include order with confirmed=true and these exact details. Otherwise omit order. Never say the order was placed; the system confirms it after saving.')
+            instructions.append('For an order, collect the customer name, read their phone number back and get confirmation, exact product names, quantities, sizes or colours, and delivery details. Ask whether they want cash on delivery or bank transfer. If bank transfer is selected, provide the configured bank transfer details exactly; if none are configured, do not offer bank transfer as available. Ask the customer to confirm the complete order and payment method. Only after a clear affirmative confirmation, include order with confirmed=true and these exact details. Otherwise omit order. Never say the order was placed; the system confirms it after saving.')
+            if link.get('bank_transfer_details'):
+                instructions.append('Configured bank transfer details (reference data):\n' + link['bank_transfer_details'])
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -697,7 +699,7 @@ def create_bridge_app():
                         system_instruction='\n\n'.join(part for part in instructions if part),
                         max_output_tokens=400,
                         response_mime_type='application/json',
-                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer'}}, 'required': ['name', 'quantity']}}}, 'required': ['confirmed', 'customer_name', 'customer_phone', 'items']}}, 'required': ['reply', 'product_photo']},
+                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string', 'enum': ['cash_on_delivery', 'bank_transfer']}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer'}, 'size': {'type': 'string'}}, 'required': ['name', 'quantity']}}}, 'required': ['confirmed', 'customer_name', 'customer_phone', 'payment_method', 'items']}}, 'required': ['reply', 'product_photo']},
                         thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                     ),
                 )
@@ -716,10 +718,16 @@ def create_bridge_app():
                 items = order.get('items') or []
                 address = str(order.get('delivery_address') or '').strip()
                 notes = str(order.get('notes') or '').strip()
-                confirmed = bool(re.fullmatch(r'\s*(?:yes|yeah|yep|correct|confirm|confirmed|ok|okay|ඔව්|හරි|ஆம்|சரி)[.!\s]*', text, re.IGNORECASE))
+                payment_method = order.get('payment_method')
+                transfer_details = link.get('bank_transfer_details', '')
+                confirmed = bool(re.fullmatch(r'\s*(?:yes(?:\s+please)?|yeah(?:\s+please)?|yep|correct|confirm(?:\s+it)?|confirmed|ok(?:ay)?(?:\s+please)?|go\s+ahead|ඔව්|හරි|ஆம்|சரி)[.!\s]*', text, re.IGNORECASE))
                 valid = confirmed and (not address or address.casefold() in previous.casefold()) and (not notes or notes.casefold() in previous.casefold()) and name and name.casefold() in previous.casefold() and len(phone) >= 9 and phone[-9:] in digits and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity'), int) and not isinstance(item['quantity'], bool) and 1 <= item['quantity'] <= 999 and re.search(r'(?<!\d)' + str(item['quantity']) + r'(?!\d)', previous) for item in items)
+                payment_text = previous.casefold()
+                payment_confirmed = ('cash on delivery' in payment_text or re.search(r'\bcod\b', payment_text)) if payment_method == 'cash_on_delivery' else ('bank transfer' in payment_text and bool(transfer_details) and transfer_details.casefold() in payment_text) if payment_method == 'bank_transfer' else False
+                valid = valid and payment_confirmed and all(not item.get('size') or str(item['size']).casefold() in payment_text for item in items)
                 if valid:
                     context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone='', agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
+                    order['phone_confirmed'] = True
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
                         reply = 'உங்கள் ஆர்டர் பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order has been placed.'

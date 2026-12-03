@@ -281,6 +281,8 @@ def build_pipeline(transport, config, context, state=call_state):
         voice = None
     instant = bool(voice) and direct
     llm_config = {**config, "replicated_voice": bool(voice)}
+    if "create_order" in config.get("enabled_tools", []) and context.caller_phone:
+        llm_config["order_caller_number"] = context.caller_phone
     if serendib_agent and not context.outbound:
         try:
             number = phonenumbers.parse("+" + config.get("caller_number", ""), None)

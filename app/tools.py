@@ -108,7 +108,8 @@ VOICE_TOOLS = [
         "Create an order only after confirming the customer's name, phone number, items, quantities and any delivery details.",
         {
             "customer_name": {"type": "string"},
-            "customer_phone": {"type": "string", "description": "Phone number provided and confirmed by the customer."},
+            "customer_phone": {"type": "string", "description": "Phone number read back and confirmed by the customer."},
+            "phone_confirmed": {"type": "boolean", "description": "True only after the customer confirms the phone number."},
             "items": {
                 "type": "array",
                 "items": {
@@ -116,14 +117,16 @@ VOICE_TOOLS = [
                     "properties": {
                         "name": {"type": "string"},
                         "quantity": {"type": "integer"},
+                        "size": {"type": "string"},
                     },
                     "required": ["name", "quantity"],
                 },
             },
             "delivery_address": {"type": "string"},
+            "payment_method": {"type": "string", "enum": ["cash_on_delivery", "bank_transfer"]},
             "notes": {"type": "string"},
         },
-        ["customer_name", "customer_phone", "items"],
+        ["customer_name", "customer_phone", "phone_confirmed", "items", "payment_method"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -417,7 +420,11 @@ class DatabaseTools:
                     raw = prices.get("price")
                     price = int(raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if raw not in (None, "") else None
                     images = p.get("images") or []
-                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": p.get("description") or "", "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "currency": prices.get("currency_code") or "", "image": images[0].get("src", "") if images else "", "available": p.get("is_in_stock")})
+                    options = [f"{a['name']}: {', '.join(str(t['name']) for t in a.get('terms', []) if isinstance(t, dict) and t.get('name'))}" for a in p.get("attributes", []) if isinstance(a, dict) and a.get("name") and a.get("terms")]
+                    description = p.get("description") or ""
+                    if options:
+                        description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
+                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": description, "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "currency": prices.get("currency_code") or "", "image": images[0].get("src", "") if images else "", "available": p.get("is_in_stock")})
                 if len(batch) < 100:
                     break
                 batch = await read_json(woo_url + "?" + urlencode({"per_page": 100, "page": page + 1}))
@@ -439,7 +446,11 @@ class DatabaseTools:
                     price = value if re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", value) and re.fullmatch(r"[A-Z]{3}", str(currency)) else None
                     availability = [v.get("available") for v in variants if isinstance(v, dict) and isinstance(v.get("available"), bool)]
                     images = p.get("images") or []
-                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": p.get("body_html") or "", "category": p.get("product_type") or "Product", "price": price, "currency": currency, "image": images[0].get("src", "") if images else "", "available": any(availability) if availability else None})
+                    options = [f"{option.get('name')}: {', '.join(dict.fromkeys(str(v.get(f'option{i}')) for v in variants if isinstance(v, dict) and v.get(f'option{i}') not in (None, '')))}" for i, option in enumerate(p.get("options") or [], 1) if isinstance(option, dict) and option.get("name") and any(isinstance(v, dict) and v.get(f"option{i}") not in (None, "") for v in variants)]
+                    description = p.get("body_html") or ""
+                    if options:
+                        description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
+                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": description, "category": p.get("product_type") or "Product", "price": price, "currency": currency, "image": images[0].get("src", "") if images else "", "available": any(availability) if availability else None})
                 if len(batch) < 250:
                     break
                 result = await read_json(shop_url + "?" + urlencode({"limit": 250, "page": page + 1}))
@@ -598,9 +609,10 @@ class DatabaseTools:
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url
+                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details
                        from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                        join customers c on c.id=l.customer_id
+                       left join portal_notification_settings s on s.customer_id=c.id
                        where l.id=%s and l.enabled and l.message_replies_enabled and a.status<>'archived'""",
                     (connection_id,),
                 ).fetchone()
@@ -640,8 +652,9 @@ class DatabaseTools:
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
-                              a.greeting,a.system_prompt
+                              a.greeting,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details
                        from portal_agents a join customers c on c.id=a.customer_id
+                       left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
                     (agent_id, customer_id),
                 ).fetchone()
@@ -653,7 +666,7 @@ class DatabaseTools:
 
     @staticmethod
     def format_agent_config(row, context=None):
-        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls")}
+        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls", "bank_transfer_details")}
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":
             config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
@@ -664,6 +677,8 @@ class DatabaseTools:
         config = await self.agent_config(context)
         if name not in config["enabled_tools"]:
             return {"ok": False, "error": "This tool is disabled."}
+        if name == "create_order" and arguments.get("phone_confirmed") is True and not arguments.get("customer_phone") and context.caller_phone and not context.connection_id:
+            arguments = {**arguments, "customer_phone": context.caller_phone}
         if name == "end_call":
             return {"ok": True}
         if name == "send_whatsapp_message":
@@ -860,6 +875,7 @@ class DatabaseTools:
                     {
                         "name": str(item.get("name", "")).strip()[:200],
                         "quantity": int(item.get("quantity", 1)),
+                        "size": str(item.get("size", "")).strip()[:80],
                     }
                     for item in arguments.get("items", [])[:50]
                     if isinstance(item, dict)
@@ -867,6 +883,8 @@ class DatabaseTools:
                 if (
                     not customer
                     or not phone
+                    or arguments.get("phone_confirmed") is not True
+                    or arguments.get("payment_method") not in ("cash_on_delivery", "bank_transfer")
                     or not items
                     or any(
                         not item["name"] or not 1 <= item["quantity"] <= 999
@@ -875,15 +893,20 @@ class DatabaseTools:
                 ):
                     return {
                         "ok": False,
-                        "error": "Confirm a name, valid phone number and item quantities.",
+                        "error": "Confirm the customer name and phone, item quantities, and payment method.",
                     }
+                if arguments.get("payment_method") == "bank_transfer":
+                    settings = db.execute("select bank_transfer_details from portal_notification_settings where customer_id=%s", (customer_id,)).fetchone()
+                    if not settings or not settings["bank_transfer_details"].strip():
+                        return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
                 row = db.execute(
                     """insert into portal_orders
-                       (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,notes)
-                       values(%s,%s,%s,%s,%s,%s,%s,%s)
+                       (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,payment_method,notes)
+                       values(%s,%s,%s,%s,%s,%s,%s,%s,%s)
                        on conflict(customer_id,call_id) do update set
                        customer_phone=excluded.customer_phone,customer_name=excluded.customer_name,
                        items=excluded.items,delivery_address=excluded.delivery_address,
+                       payment_method=excluded.payment_method,
                        notes=excluded.notes,updated_at=now()
                        returning id,customer_name,items,status,(xmax = 0) as created""",
                     (
@@ -894,6 +917,7 @@ class DatabaseTools:
                         customer,
                         Jsonb(items),
                         str(arguments.get("delivery_address", ""))[:1000],
+                        arguments.get("payment_method") if arguments.get("payment_method") in ("cash_on_delivery", "bank_transfer") else "",
                         str(arguments.get("notes", ""))[:2000],
                     ),
                 ).fetchone()
