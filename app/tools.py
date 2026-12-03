@@ -609,7 +609,7 @@ class DatabaseTools:
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
+                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
                        from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                        join customers c on c.id=l.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
@@ -652,7 +652,7 @@ class DatabaseTools:
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
-                              a.greeting,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
+                              a.greeting,a.persona,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
                        from portal_agents a join customers c on c.id=a.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
@@ -666,7 +666,7 @@ class DatabaseTools:
 
     @staticmethod
     def format_agent_config(row, context=None):
-        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls", "bank_transfer_details", "payment_methods")}
+        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "persona", "system_prompt", "max_calls", "bank_transfer_details", "payment_methods")}
         config["payment_methods"] = config["payment_methods"] or ([{"name": "Bank transfer", "details": config["bank_transfer_details"]}] if config["bank_transfer_details"] else [{"name": "Cash on delivery", "details": ""}])
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":

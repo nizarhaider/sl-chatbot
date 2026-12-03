@@ -4,6 +4,14 @@ from zoneinfo import ZoneInfo
 BUSINESS_SCOPE = "Stay within the business, its products, services, and customer support. Politely redirect unrelated requests without answering them."
 
 
+def shared_persona(agent_config):
+    return "\n\n".join(
+        part
+        for part in (agent_config.get("persona", "").strip(), BUSINESS_SCOPE)
+        if part
+    )
+
+
 def opening_greeting(agent_config):
     return agent_config.get("greeting", "").strip()
 
@@ -33,4 +41,4 @@ For inbound Serendib AI calls, act as a helpful sales agent:
     if "create_order" in agent_config.get("enabled_tools", []) and agent_config.get("order_caller_number"):
         instructions += "\nThe caller ID for this order is " + agent_config["order_caller_number"] + ". Ask whether to use this number, read it back digit by digit and wait for confirmation. Use it for the order only after confirmation; accept another number if provided and confirm that instead."
     opening = f"Opening greeting:\n{greeting}" if greeting else ""
-    return "\n\n".join(part for part in (instructions, opening, batch, BUSINESS_SCOPE) if part)
+    return "\n\n".join(part for part in (shared_persona(agent_config), instructions, opening, batch) if part)

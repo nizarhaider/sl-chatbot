@@ -10,6 +10,8 @@ Administrators edit each agent's opening greeting and system prompt in the porta
 Voice agents page. The portal saves them to Neon, and the runtime reads them for
 each call. Model, audio rates and runtime limits remain in `app/config.py`.
 Credentials stay in `.env`; agent ownership and tool permissions stay in Neon.
+The agent's shared persona is loaded from Neon and composed into both call and
+WhatsApp reply prompts. Call and message instructions remain channel-specific.
 
 ## Four runtime modules
 

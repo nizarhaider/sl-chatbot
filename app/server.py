@@ -36,7 +36,7 @@ load_dotenv()
 
 from app.agent import prewarm, run_agent
 from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
-from app.prompts import BUSINESS_SCOPE
+from app.prompts import shared_persona
 from app.store import call_state
 from app.tools import CallContext, DatabaseTools, connection, whatsapp_api
 
@@ -666,7 +666,7 @@ def create_bridge_app():
         if not data:
             return {'reply': ''}
         link, references = data
-        instructions = [BUSINESS_SCOPE, 'You are this business’s customer service agent. Use only the supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is not available, say so briefly. Do not claim stock or variant availability unless the reference data confirms it. Follow the text reply instructions only; call instructions and opening greetings do not apply. Reply naturally in the language the sender used. Do not ask them to choose a language or present a language selector. Keep replies concise. Do not claim to have made bookings, orders, tickets, or other changes. If asked to do something you cannot do in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If the needed information is unavailable, say so briefly. Do not claim stock or variant availability unless reference data confirms it. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help.', (link['text_reply_instructions'] or '').strip()]
         if body.get('image_attached') == 'true':
             instructions.append('The customer attached a photo, but you cannot view it. Do not identify the image or claim its availability. Ask the customer for the product name or a link.')
         can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
@@ -788,9 +788,12 @@ def create_bridge_app():
             await socket.close(code=1008)
             return
         row = await query("""select a.id,a.customer_id,a.name,a.company_name,a.languages,a.tools,a.max_calls,
-            a.version,c.portal_tools,a.greeting,a.system_prompt from portal_whatsapp_links l
+            a.version,c.portal_tools,a.greeting,a.persona,a.system_prompt,
+            coalesce(s.bank_transfer_details,'') as bank_transfer_details,
+            coalesce(s.payment_methods,'[]'::jsonb) as payment_methods from portal_whatsapp_links l
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
             join customers c on c.id=a.customer_id
+            left join portal_notification_settings s on s.customer_id=c.id
             where l.id=%s and l.enabled and a.status<>'archived'""", (customer,))
         if not row:
             await socket.close(code=1008)
