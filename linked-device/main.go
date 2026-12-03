@@ -694,7 +694,13 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
 		return
 	}
-	payload, err := json.Marshal(map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil)})
+	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil)}
+	if image != nil && image.GetFileLength() <= 5_000_000 {
+		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
+			payloadData["image"] = base64.StdEncoding.EncodeToString(data)
+		}
+	}
+	payload, err := json.Marshal(payloadData)
 	if err != nil {
 		return
 	}
