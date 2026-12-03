@@ -28,7 +28,7 @@ def is_explicit_confirmation(value):
     text = re.sub(r"[^\w']+", " ", str(value).casefold()).strip()
     if re.search(r"\b(no|not|wait|change|instead|actually|wrong|stop|cancel|don't|do not|but|if|unless|maybe|perhaps|depends)\b|not sure|எனக்குத் தெரியவில்லை|එපා|வேண்டாம்", text):
         return False
-    return bool(re.search(r"\b(yes|yeah|yep|sure|correct|right|go ahead|please do|confirmed|ok|okay)\b|ඔව්|හරි|ow|hari|ஆம்|சரி|செய்யுங்கள்|செய்யலாம்", text))
+    return bool(re.search(r"\b(yes|yeah|yep|sure|correct|right|go ahead|go for it|please do|confirmed|ok|okay|alright|fine|perfect|all good|sounds? good|looks? good|that works)\b|ඔව්|හරි|ow|hari|ஆம்|சரி|செய்யுங்கள்|செய்யலாம்", text))
 
 
 def is_order_confirmation_question(value):
