@@ -10,6 +10,7 @@ import socket
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
+from io import BytesIO
 from threading import Lock
 from urllib.parse import urlencode, urljoin, urlsplit
 
@@ -18,6 +19,7 @@ import httpx
 import phonenumbers
 import psycopg
 from google import genai
+from PIL import Image, ImageOps
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
@@ -99,6 +101,32 @@ def verified_product_url(website, value):
     if parsed.scheme in ("http", "https") and website_domain and (parsed.hostname or "").lower().removeprefix("www.") == website_domain:
         return candidate
     return ""
+
+
+def optimize_whatsapp_image(content, content_type):
+    try:
+        with Image.open(BytesIO(content)) as source:
+            image = ImageOps.exif_transpose(source)
+            image.thumbnail((1280, 1280), Image.Resampling.LANCZOS)
+            if image.mode in ("RGBA", "LA") or "transparency" in image.info:
+                rgba = image.convert("RGBA")
+                flattened = Image.new("RGB", rgba.size, "white")
+                flattened.paste(rgba, mask=rgba.getchannel("A"))
+                image = flattened
+            else:
+                image = image.convert("RGB")
+            best, best_type = content, content_type
+            for quality in (82, 72, 62):
+                output = BytesIO()
+                image.save(output, format="JPEG", quality=quality, optimize=True, progressive=True)
+                candidate = output.getvalue()
+                if len(candidate) < len(best):
+                    best, best_type = candidate, "image/jpeg"
+                if len(candidate) <= 900_000:
+                    break
+            return best, best_type
+    except (Image.DecompressionBombError, OSError, ValueError):
+        return content, content_type
 
 
 @dataclass
@@ -1178,6 +1206,7 @@ class WhatsAppAPI:
         recipient = phone if connection_id and re.fullmatch(r"\d{10,20}@(lid|s\.whatsapp\.net)", phone) else normalize_phone_number(phone)
         if not recipient:
             return False
+        content, content_type = optimize_whatsapp_image(content, content_type)
         if connection_id:
             client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
             try:
