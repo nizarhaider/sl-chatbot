@@ -65,9 +65,10 @@ func (a *audioQueue) add(b []byte) {
 func (a *audioQueue) clear() { a.mu.Lock(); a.data = nil; a.mu.Unlock() }
 
 type manager struct {
-	db       *pgxpool.Pool
-	mu       sync.Mutex
-	sessions map[string]*linkedSession
+	db         *pgxpool.Pool
+	mu         sync.Mutex
+	sessions   map[string]*linkedSession
+	chatQueues map[string]chan struct{}
 }
 
 type linkedSession struct {
@@ -138,7 +139,26 @@ func (m *manager) run(ctx context.Context, id string) {
 			log.Printf("WhatsApp call offer event received for connection %s", id)
 		case *events.Message:
 			if !event.Info.IsGroup && !event.Info.IsNewsletterStatus {
-				go m.replyToMessage(ctx, id, client, event)
+				key := id + ":" + event.Info.Chat.ToNonAD().String()
+				m.mu.Lock()
+				previous := m.chatQueues[key]
+				done := make(chan struct{})
+				m.chatQueues[key] = done
+				m.mu.Unlock()
+				go func() {
+					if previous != nil {
+						<-previous
+					}
+					defer func() {
+						m.mu.Lock()
+						if m.chatQueues[key] == done {
+							delete(m.chatQueues, key)
+						}
+						close(done)
+						m.mu.Unlock()
+					}()
+					m.replyToMessage(ctx, id, client, event)
+				}()
 			}
 		case *events.Connected:
 			m.status(id, "connected", "", "", 0)
@@ -322,7 +342,7 @@ func main() {
 	defer db.Close()
 	store.DeviceProps.Os = proto.String("SerendibAI")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
-	m := &manager{db: db, sessions: map[string]*linkedSession{}}
+	m := &manager{db: db, sessions: map[string]*linkedSession{}, chatQueues: map[string]chan struct{}{}}
 	rows, err := db.Query(ctx, `select id::text from portal_whatsapp_links where enabled`)
 	if err != nil {
 		log.Fatal("Unable to load linked accounts")
@@ -694,7 +714,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
 		return
 	}
-	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil)}
+	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil), "sender_phone": phone}
 	if image != nil && image.GetFileLength() <= 5_000_000 {
 		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
 			payloadData["image"] = base64.StdEncoding.EncodeToString(data)

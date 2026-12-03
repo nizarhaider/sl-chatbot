@@ -51,6 +51,7 @@ from app.tools import (
     DatabaseTools,
     close_pool,
     connection,
+    valid_order_phone,
     whatsapp_api,
 )
 
@@ -747,7 +748,7 @@ def create_bridge_app():
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id')))
-        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Confirm a variant only when its matching variant_stock entry is explicitly in stock; if missing or unknown, say availability cannot be confirmed. Do not rely on earlier chat claims about stock. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Confirm a variant only when its matching variant_stock entry is explicitly in stock; if missing or unknown, say availability cannot be confirmed. Do not rely on earlier chat claims about stock. For a follow-up about a photo, use any product identified in the earlier conversation and ask for clarification if its identity is uncertain. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         image_parts = []
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
@@ -772,7 +773,7 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            instructions.append('For an order, identify an active catalogue product and use quantity one if none is given. Ask once whether to use the WhatsApp caller number; if unavailable, ask for a number. Size, colour, address, payment choice, name, and other details are optional and must not block recording the request. Summarize the product and phone choice, ask once whether to proceed, and understand the reply from context. Proceed if the customer confirms; do not proceed if they decline. Do not require a particular phrase. Never say it was recorded before saving.')
+            instructions.append('For an order, identify an active catalogue product and use quantity one if none is given. Use the sender WhatsApp number automatically unless they provide a different number. If it is unavailable, ask for a number. Size, colour, address, payment choice, name, and other details are optional and must not block recording the request. Summarize the product and phone choice, ask once whether to proceed, and understand the reply from context. Proceed if the customer confirms; do not proceed if they decline. Do not require a particular phrase. Never say it was recorded before saving.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -818,8 +819,8 @@ def create_bridge_app():
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 valid = valid and (not payment_method or bool(configured))
                 if valid:
-                    caller_digits = re.sub(r'\D', '', peer.split('@', 1)[0])
-                    caller_phone = ('+' + caller_digits) if len(caller_digits) >= 10 else ''
+                    sender_phone = str(body.get('sender_phone', ''))
+                    caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
                     context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
                     if not phone:
                         phone = re.sub(r'\D', '', caller_phone)
