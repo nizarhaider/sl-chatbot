@@ -129,33 +129,29 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "create_order",
-        "Create an order only after the caller clearly confirms the final order summary.",
+        "Record an order request after the caller confirms the final summary. Require a valid phone number and an active catalogue product; optional details may include size, colour, or other preferences.",
         {
-            "customer_name": {"type": "string"},
-            "customer_name_confirmed": {"type": "boolean", "description": "True only after the caller confirms the exact name they gave."},
-            "customer_phone": {"type": "string", "description": "Use the current caller number after a clear yes; otherwise use the alternative number they gave."},
-            "phone_confirmed": {"type": "boolean", "description": "True only after a clear confirmation to use the current number or the alternative number read back once."},
-            "items_confirmed": {"type": "boolean", "description": "True only after the caller confirms all item names, quantities, and listed options."},
+            "customer_name": {"type": "string", "description": "Name only if the caller provided it."},
+            "customer_phone": {"type": "string", "description": "Confirmed number, or the current caller number."},
+            "phone_confirmed": {"type": "boolean", "description": "True when the caller agreed to use their caller ID or confirmed another number."},
             "items": {
                 "type": "array",
                 "items": {
                     "type": "object",
                     "properties": {
                         "name": {"type": "string"},
-                        "quantity": {"type": "integer"},
-                        "size": {"type": "string"},
+                        "quantity": {"type": "integer", "default": 1},
+                        "details": {"type": "string", "description": "Optional preferences such as size, colour, or other product-specific details."},
                     },
-                    "required": ["name", "quantity"],
+                    "required": ["name"],
                 },
             },
-            "delivery_address": {"type": "string"},
-            "delivery_address_confirmed": {"type": "boolean", "description": "True only after the caller confirms the address exactly as heard."},
-            "payment_method": {"type": "string", "description": "Exact name of a method listed in Payments settings and explicitly selected by the caller."},
-            "payment_method_confirmed": {"type": "boolean", "description": "True only after the caller selects or confirms this configured payment method."},
             "order_confirmed": {"type": "boolean", "description": "True only after the caller says yes to the final order summary."},
+            "delivery_address": {"type": "string"},
+            "payment_method": {"type": "string"},
             "notes": {"type": "string"},
         },
-        ["customer_name", "customer_name_confirmed", "customer_phone", "phone_confirmed", "items", "items_confirmed", "delivery_address", "delivery_address_confirmed", "payment_method", "payment_method_confirmed", "order_confirmed"],
+        ["customer_phone", "phone_confirmed", "items", "order_confirmed"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -708,7 +704,7 @@ class DatabaseTools:
         config = await self.agent_config(context)
         if name not in config["enabled_tools"]:
             return {"ok": False, "error": "This tool is disabled."}
-        if name == "create_order" and arguments.get("phone_confirmed") is True and not arguments.get("customer_phone") and context.caller_phone and not context.connection_id:
+        if name == "create_order" and arguments.get("phone_confirmed") is True and str(arguments.get("customer_phone", "")).strip().casefold() in ("", "unknown", "n/a", "na") and context.caller_phone:
             arguments = {**arguments, "customer_phone": context.caller_phone}
         if name == "end_call":
             return {"ok": True}
@@ -917,21 +913,15 @@ class DatabaseTools:
                     {
                         "name": str(item.get("name", "")).strip()[:200],
                         "quantity": int(item.get("quantity", 1)),
-                        "size": str(item.get("size", "")).strip()[:80],
+                        "details": str(item.get("details", "")).strip()[:500],
                     }
                     for item in arguments.get("items", [])[:50]
                     if isinstance(item, dict)
                 ]
                 if (
-                    not customer
-                    or not phone
-                    or arguments.get("customer_name_confirmed") is not True
+                    not phone
                     or arguments.get("phone_confirmed") is not True
-                    or arguments.get("items_confirmed") is not True
-                    or arguments.get("delivery_address_confirmed") is not True
-                    or arguments.get("payment_method_confirmed") is not True
                     or arguments.get("order_confirmed") is not True
-                    or not selected_method
                     or not items
                     or any(
                         not item["name"] or not 1 <= item["quantity"] <= 999
@@ -940,11 +930,11 @@ class DatabaseTools:
                 ):
                     return {
                         "ok": False,
-                        "error": "Confirm the exact customer name, phone, catalogue items, delivery address, configured payment method, and final order summary before placing the order.",
+                        "error": "A valid confirmed phone number, catalogue product, and positive final confirmation are required.",
                     }
-                if any(item["size"] for item in items):
-                    return {"ok": False, "error": "The catalogue does not list selectable sizes. Do not place the order with an unverified size; offer a team follow-up instead."}
-                if "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
+                if payment_method and not selected_method:
+                    return {"ok": False, "error": "That payment method is not configured. Leave it blank so the team can confirm payment details."}
+                if selected_method and "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
                     return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
                 products = db.execute(
                     """select name,stock,website_in_stock from portal_products
@@ -976,7 +966,7 @@ class DatabaseTools:
                         customer,
                         Jsonb(items),
                         str(arguments.get("delivery_address", ""))[:1000],
-                        selected_method["name"],
+                        selected_method["name"] if selected_method else "",
                         str(arguments.get("notes", ""))[:2000],
                     ),
                 ).fetchone()

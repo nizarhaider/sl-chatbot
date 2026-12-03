@@ -682,7 +682,7 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            instructions.append('For an order, collect and confirm the exact name, phone, catalogue items, quantity, listed options and address. Offer only the Payments settings options. Present the full order summary and ask whether to place it; wait for the next message and a clear yes with no changes. Do not read the current caller number aloud or repeat it in the final summary. Only create an order when the immediately preceding assistant message asked for final confirmation and this message is a clear affirmative. Otherwise omit order. Never say it was placed; the system confirms after saving.')
+            instructions.append('For an order, identify an active catalogue product and use quantity one if none is given. Ask once whether to use the WhatsApp caller number; if unavailable, ask for a number. Size, colour, address, payment choice, name, and other details are optional and must not block recording the request. Summarize the product and whether the caller number will be used, then ask whether to place the request. Any clear positive answer counts; corrections or a no do not. Only create an order when the immediately preceding assistant message asked for final confirmation and this message is positive. Never say it was recorded before saving.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -707,7 +707,7 @@ def create_bridge_app():
                         system_instruction='\n\n'.join(part for part in instructions if part),
                         max_output_tokens=400,
                         response_mime_type='application/json',
-                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer'}, 'size': {'type': 'string'}}, 'required': ['name', 'quantity']}}}, 'required': ['confirmed', 'customer_name', 'customer_phone', 'payment_method', 'items']}}, 'required': ['reply', 'product_photo']},
+                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo']},
                         thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                     ),
                 )
@@ -722,25 +722,24 @@ def create_bridge_app():
                 previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
                 name = str(order.get('customer_name', '')).strip()
                 phone = re.sub(r'\D', '', str(order.get('customer_phone', '')))
-                digits = re.sub(r'\D', '', previous)
                 items = order.get('items') or []
-                address = str(order.get('delivery_address') or '').strip()
-                notes = str(order.get('notes') or '').strip()
                 payment_method = order.get('payment_method')
                 methods = link.get('payment_methods')
                 confirmed = is_explicit_confirmation(text)
                 awaiting_confirmation = is_order_confirmation_question(previous)
-                valid = confirmed and awaiting_confirmation and address and address.casefold() in previous.casefold() and (not notes or notes.casefold() in previous.casefold()) and name and name.casefold() in previous.casefold() and len(phone) >= 9 and phone[-9:] in digits and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity'), int) and not isinstance(item.get('quantity'), bool) and 1 <= item.get('quantity') <= 999 and re.search(r'(?<!\d)' + str(item['quantity']) + r'(?!\d)', previous) for item in items)
-                payment_text = previous.casefold()
+                valid = confirmed and awaiting_confirmation and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
-                payment_confirmed = bool(configured and configured['name'].casefold() in payment_text and (not configured.get('details') or re.sub(r'\s+', ' ', configured['details'].casefold()) in re.sub(r'\s+', ' ', payment_text)))
-                valid = valid and payment_confirmed and all(not item.get('size') or str(item['size']).casefold() in payment_text for item in items)
+                valid = valid and (not payment_method or bool(configured))
                 if valid:
-                    context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone='', agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
-                    order.update(customer_name_confirmed=True, phone_confirmed=True, items_confirmed=True, delivery_address_confirmed=True, payment_method_confirmed=True, order_confirmed=True)
+                    caller_digits = re.sub(r'\D', '', peer.split('@', 1)[0])
+                    caller_phone = ('+' + caller_digits) if len(caller_digits) >= 10 else ''
+                    context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
+                    if not phone:
+                        phone = re.sub(r'\D', '', caller_phone)
+                    order.update(customer_name=name, customer_phone=order.get('customer_phone') or caller_phone, phone_confirmed=bool(phone), order_confirmed=True)
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
-                        reply = 'உங்கள் ஆர்டர் பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order has been placed.'
+                        reply = 'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order request has been recorded.'
                         if placed.get('order', {}).get('created'):
                             async def notify_order():
                                 try:
@@ -755,7 +754,7 @@ def create_bridge_app():
                     else:
                         reply = 'மன்னிக்கவும், ஆர்டரை பதிவு செய்ய முடியவில்லை. மீண்டும் முயற்சிக்கவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'සමාවන්න, ඇණවුම සටහන් කළ නොහැකි වුණා. නැවත උත්සාහ කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Sorry, I could not place the order. Please try again.'
                 else:
-                    reply = 'ஆர்டரை பதிவு செய்வதற்கு முன் உங்கள் பெயர், தொலைபேசி எண், பொருட்கள், அளவுகள் மற்றும் விநியோக விவரங்களை உறுதிப்படுத்தவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඇණවුම සටහන් කිරීමට පෙර ඔබගේ නම, දුරකථන අංකය, භාණ්ඩ, ප්‍රමාණ සහ බෙදාහැරීමේ විස්තර තහවුරු කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Please confirm your name, phone number, items, quantities and delivery details before I place the order.'
+                    reply = 'தயவுசெய்து பொருளை உறுதிப்படுத்தி, தேவைப்பட்டால் செல்லுபடியாகும் தொலைபேசி எண்ணை வழங்கவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'කරුණාකර භාණ්ඩය තහවුරු කර, අවශ්‍ය නම් වලංගු දුරකථන අංකයක් ලබා දෙන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'I could not verify the product or phone. Please confirm the product and share a valid number if needed.'
             model_ms = (time.perf_counter() - model_started) * 1000
             if result.usage_metadata:
                 async def save_usage():
