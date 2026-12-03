@@ -264,20 +264,6 @@ def run_runtime():
 
     app = create_app()
     agent_id = os.environ["VOICE_AGENT_ID"]
-    tunnel = None
-    if os.environ.get("CLOUDFLARED_TUNNEL_TOKEN"):
-        tunnel = subprocess.Popen(
-            [
-                "cloudflared",
-                "tunnel",
-                "--no-autoupdate",
-                "run",
-                "--token",
-                os.environ["CLOUDFLARED_TUNNEL_TOKEN"],
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
 
     stopped = threading.Event()
     restart_requested = threading.Event()
@@ -300,9 +286,7 @@ def run_runtime():
                     "cpu_percent": psutil.cpu_percent(),
                     "memory_mb": round(process.memory_info().rss / 1048576, 1),
                     "status": status,
-                    "runtime_url": "https://whatsapp.serendibai.lk"
-                    if tunnel and tunnel.poll() is None
-                    else "",
+                    "runtime_url": os.environ.get("VOICE_RUNTIME_URL", ""),
                     "error": "Gemini startup failed. Check the configured API key and model."
                     if status == "error"
                     else "",
@@ -348,12 +332,6 @@ def run_runtime():
         stopped.set()
         if thread:
             thread.join(timeout=15)
-        if tunnel:
-            tunnel.terminate()
-            try:
-                tunnel.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                tunnel.kill()
 
     if restart_requested.is_set():
         os.execv(sys.executable, [sys.executable, "-m", "app.server"])

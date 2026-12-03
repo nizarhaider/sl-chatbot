@@ -71,14 +71,15 @@ go build -o /tmp/serendib-linked-device .`. The deployment runs the adapter,
 audio bridge and their Cloudflare tunnel as separate systemd services.
 
 `uv sync --locked` installs dependencies. `uv run ruff check .` validates Python code.
-`./deploy.sh --env local` starts on port 8081 and may connect the production tunnel;
-do not start it alongside the hosted service. `--env remote` is used by
+`./deploy.sh --env local` starts on port 8081 without a public tunnel. Do not
+start it alongside the hosted service. `--env remote` is used by
 `voice-agent.service` on the existing Mumbai EC2 host. Production requires uv,
-Python 3.12, ffmpeg and cloudflared. Upload source, run `uv sync --locked`, and
+Python 3.12 and ffmpeg. Upload source, run `uv sync --locked`, and
 restart the service only during the agreed cutover. Remove deleted application
 files from the deployment directory as part of that cutover.
 
-Pushes to `main` deploy this directory to EC2 and restart `voice-agent.service`.
+Pushes to `main` deploy this directory to EC2, restart the voice service and
+linked tunnel, and verify both local and public health endpoints.
 
 Shutdown stops calls, flushes recordings and drains database writes before closing
 HTTP clients. Recordings remain MP3 in private S3, caller left and agent right.
