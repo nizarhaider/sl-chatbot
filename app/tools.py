@@ -82,6 +82,25 @@ def agent_ids():
     return os.environ["VOICE_AGENT_ID"], os.environ["VOICE_CUSTOMER_ID"]
 
 
+def valid_order_phone(value):
+    try:
+        number = phonenumbers.parse(str(value or ""), "LK")
+        if phonenumbers.is_valid_number(number) and not number.extension:
+            return phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164)
+    except phonenumbers.NumberParseException:
+        pass
+    return ""
+
+
+def verified_product_url(website, value):
+    candidate = str(value or "")
+    parsed = urlsplit(candidate)
+    website_domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
+    if parsed.scheme in ("http", "https") and website_domain and (parsed.hostname or "").lower().removeprefix("www.") == website_domain:
+        return candidate
+    return ""
+
+
 @dataclass
 class CallContext:
     call_id: str
@@ -170,7 +189,7 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "send_product_image",
-        "Send a product photo and details to this caller when they ask for it. Use the exact product name returned by search_products.",
+        "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
         {"product_name": {"type": "string"}},
         ["product_name"],
     ),
@@ -702,8 +721,11 @@ class DatabaseTools:
         config = await self.agent_config(context)
         if name not in config["enabled_tools"]:
             return {"ok": False, "error": "This tool is disabled."}
-        if name == "create_order" and arguments.get("phone_confirmed") is True and str(arguments.get("customer_phone", "")).strip().casefold() in ("", "unknown", "n/a", "na") and context.caller_phone:
-            arguments = {**arguments, "customer_phone": context.caller_phone}
+        if name == "create_order" and arguments.get("phone_confirmed") is True:
+            phone = valid_order_phone(arguments.get("customer_phone"))
+            caller_phone = valid_order_phone(context.caller_phone)
+            if not phone and caller_phone:
+                arguments = {**arguments, "customer_phone": caller_phone}
         if name == "end_call":
             return {"ok": True}
         if name == "send_whatsapp_message":
@@ -768,11 +790,23 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
-                caption = "\n\n".join(part for part in (item["name"], f"{item['currency']} {item['price']}".strip() if item["price"] else "", item["description"][:600], item["url"]) if part)
+                product_url = verified_product_url(website, item.get("url"))
+                caption = "\n\n".join(part for part in (item["name"], f"{item['currency']} {item['price']}".strip() if item["price"] else "", item["description"][:600], product_url) if part)
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
-                return {"ok": sent, "product": item["name"] if sent else None}
+                return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                 return {"ok": False, "error": "The website photo could not be sent."}
+        product_url = ""
+        try:
+            website = await self.website_url(context.customer_id)
+            if website:
+                item = await self.website_search(website, product["name"])
+                if item and "products" in item:
+                    item = next((candidate for candidate in item["products"] if candidate.get("name", "").casefold() == product["name"].casefold()), None)
+                if isinstance(item, dict) and item.get("name", "").casefold() == product["name"].casefold():
+                    product_url = verified_product_url(website, item.get("url"))
+        except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError, KeyError, psycopg.Error, genai.errors.APIError) as error:
+            logger.warning("Product page lookup failed: %s", type(error).__name__)
         try:
             if product["image"]:
                 content, content_type = bytes(product["image"]), product["image_type"]
@@ -781,11 +815,11 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = "\n\n".join(part for part in (product["name"], f"{product['currency']} {product['price']}" if product["price"] is not None else "", product["description"][:600]) if part)
+            caption = "\n\n".join(part for part in (product["name"], f"{product['currency']} {product['price']}" if product["price"] is not None else "", product["description"][:600], product_url) if part)
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
-        return {"ok": sent, "product": product["name"] if sent else None}
+        return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
 
     def _execute(self, name, arguments, context, config):
         agent_id, customer_id = (
