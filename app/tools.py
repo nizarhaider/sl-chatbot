@@ -703,39 +703,37 @@ class DatabaseTools:
                     from portal_products where customer_id=%s and status='active' and (image is not null or website_image_url<>'') order by name limit 101""", (customer_id,)).fetchall()
         return await asyncio.to_thread(load)
 
-    async def text_reply_data(self, connection_id, query):
+    async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():
             terms = search_terms(query)
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
-                       from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
-                       join customers c on c.id=l.customer_id
-                       left join portal_notification_settings s on s.customer_id=c.id
-                       where l.id=%s and l.enabled and l.message_replies_enabled and a.status<>'archived'""",
-                    (connection_id,),
+                    """with link as (
+                           select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
+                           from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
+                           join customers c on c.id=l.customer_id
+                           left join portal_notification_settings s on s.customer_id=c.id
+                           where l.id=%s and l.enabled and l.message_replies_enabled and a.status<>'archived'
+                       )
+                       select link.*,
+                         coalesce((select jsonb_agg(jsonb_build_object('id',k.id,'name',k.name,'content',k.content) order by k.rank desc) from (
+                           select id,name,left(content,100000) as content,ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
+                           from portal_documents where customer_id=link.customer_id::uuid
+                           and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
+                           order by rank desc limit 5
+                         ) k),'[]'::jsonb) as knowledge,
+                         coalesce((select jsonb_agg(to_jsonb(p)) from (
+                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                           from portal_products where customer_id=link.customer_id::uuid and status='active'
+                           and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
+                           order by name limit case when %s then 100 else 15 end
+                         ) p),'[]'::jsonb) as products from link""",
+                    (connection_id, terms, terms, like, include_catalogue, terms, like, include_catalogue),
                 ).fetchone()
                 if not link:
                     return None
-                references = db.execute(
-                    """with knowledge as (
-                           select id,name,left(content,100000) as content,
-                                  ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
-                           from portal_documents where customer_id=%s
-                           and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
-                           order by rank desc limit 5
-                       ), products as (
-                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
-                           from portal_products where customer_id=%s and status='active'
-                           and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
-                                @@ websearch_to_tsquery('simple',%s) or name ilike %s)
-                           limit 15
-                       )
-                       select coalesce((select jsonb_agg(jsonb_build_object('id',id,'name',name,'content',content) order by rank desc) from knowledge),'[]'::jsonb) as knowledge,
-                              coalesce((select jsonb_agg(to_jsonb(products)) from products),'[]'::jsonb) as products""",
-                    (terms, link["customer_id"], terms, like, link["customer_id"], terms, like),
-                ).fetchone()
+                references = {"knowledge": link.pop("knowledge"), "products": link.pop("products")}
                 for document in references["knowledge"]:
                     document["content"] = knowledge_excerpt(document["content"], query)
                 return link, references
