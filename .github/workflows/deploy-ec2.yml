@@ -50,9 +50,9 @@ jobs:
 
       - name: Verify voice runtime
         run: |
-          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if curl -fsS --max-time 2 http://127.0.0.1:8081/health >/dev/null; then echo "Voice service is healthy."; exit 0; fi; sleep 2; done; sudo systemctl show voice-agent.service -p ActiveState -p SubState -p Result -p ExecMainStatus; exit 1'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if curl --silent --output /dev/null --fail --max-time 2 http://127.0.0.1:8081/health; then echo "Voice service is healthy."; exit 0; fi; sleep 2; done; sudo systemctl show voice-agent.service -p ActiveState -p SubState -p Result -p ExecMainStatus; sudo journalctl -u voice-agent.service --since "-5 minutes" --no-pager -o cat | grep -E "No enabled voice agent|No voice agent matches|Starting voice server|Traceback|ModuleNotFound|psycopg|Exception|ERROR" | tail -20 || true; exit 1'
           for attempt in $(seq 1 30); do
-            if curl -fsS --max-time 5 https://whatsapp.serendibai.lk/health >/dev/null; then
+            if curl --silent --output /dev/null --fail --max-time 5 https://whatsapp.serendibai.lk/health; then
               echo "Voice tunnel is healthy."
               exit 0
             fi
