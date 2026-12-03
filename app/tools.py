@@ -104,7 +104,7 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "search_products",
-        "Search the workspace catalogue and configured website for products, prices and stock; never promise unknown availability.",
+        'Search the workspace catalogue and configured website for products, prices and stock; use "*" to list all active catalogue products; never promise unknown availability.',
         {"query": {"type": "string"}},
         ["query"],
     ),
@@ -816,14 +816,22 @@ class DatabaseTools:
                         row["id"] = str(row["id"])
                         row["content"] = knowledge_excerpt(row["content"], query)
                 else:
-                    rows = db.execute(
-                        """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
-                           from portal_products where customer_id=%s and status='active'
-                           and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
-                                @@ websearch_to_tsquery('simple',%s) or name ilike %s)
-                           limit 15""",
-                        (customer_id, terms, like),
-                    ).fetchall()
+                    if query.strip() == "*":
+                        rows = db.execute(
+                            """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                               from portal_products where customer_id=%s and status='active'
+                               order by updated_at desc limit 20""",
+                            (customer_id,),
+                        ).fetchall()
+                    else:
+                        rows = db.execute(
+                            """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                               from portal_products where customer_id=%s and status='active'
+                               and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
+                                    @@ websearch_to_tsquery('simple',%s) or name ilike %s)
+                               limit 15""",
+                            (customer_id, terms, like),
+                        ).fetchall()
                     for row in rows:
                         if row["price"] is not None:
                             row["price"] = float(row["price"])
