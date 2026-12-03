@@ -203,9 +203,9 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "create_order",
-        "Record an order request after the caller confirms the name, phone and product together. A valid phone number and active catalogue product are required; size, colour and other details are optional.",
+        "Record an order request after the caller confirms the product and contact number. Include their name if given; a first name is enough.",
         {
-            "customer_name": {"type": "string", "description": "The name the caller gave for the order."},
+            "customer_name": {"type": "string", "description": "Name the caller gave, if any; a first name is enough."},
             "customer_phone": {"type": "string", "description": "The number confirmed in the order summary; omit to use the calling number."},
             "items": {
                 "type": "array",
@@ -224,7 +224,7 @@ VOICE_TOOLS = [
             "payment_method": {"type": "string"},
             "notes": {"type": "string"},
         },
-        ["customer_name", "items", "order_confirmed"],
+        ["items", "order_confirmed"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -1027,8 +1027,6 @@ class DatabaseTools:
                     phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164) if phonenumbers.is_valid_number(number) and not number.extension else ""
                 except phonenumbers.NumberParseException:
                     phone = ""
-                if not customer and not context.call_id.startswith("message:"):
-                    return {"ok": False, "code": "name_missing", "error": "Ask the caller for their name for the order."}
                 if not phone:
                     return {"ok": False, "code": "invalid_phone", "error": "The phone number did not validate. Tell the caller it is invalid and ask them to provide it again. Do not repeat the full order summary."}
                 if arguments.get("order_confirmed") is not True:
