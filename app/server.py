@@ -828,6 +828,14 @@ def create_bridge_app():
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
                         reply = 'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு விரைவில் உங்களைத் தொடர்புகொள்ளும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා. අපගේ කණ්ඩායම ඉක්මනින් ඔබව සම්බන්ධ කරගනී.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order request has been recorded. Our team will get in touch with you soon.'
+                        if configured and 'bank transfer' in configured['name'].casefold():
+                            details = configured['details'].strip()
+                            if re.search(r'[\u0b80-\u0bff]', previous):
+                                reply = f'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது. வங்கி விவரங்கள்:\n{details}\nபணம் செலுத்திய ரசீதை இங்கே அனுப்புங்கள். ஆர்டரை உறுதிப்படுத்த எங்கள் குழுவில் ஒருவர் உங்களை அழைப்பார்.'
+                            elif re.search(r'[\u0d80-\u0dff]', previous):
+                                reply = f'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා. බැංකු විස්තර:\n{details}\nකරුණාකර ගෙවීම් රිසිට්පත මෙහි එවන්න. ඇණවුම තහවුරු කිරීමට අපගේ කණ්ඩායමේ කෙනෙක් ඔබට කතා කරයි.'
+                            else:
+                                reply = f'Your order request has been recorded. Bank details:\n{details}\nPlease send the payment receipt here. A member of our team will call you to confirm the order.'
                         if placed.get('order', {}).get('created'):
                             async def notify_order():
                                 try:
