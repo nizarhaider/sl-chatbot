@@ -123,7 +123,7 @@ VOICE_TOOLS = [
                 },
             },
             "delivery_address": {"type": "string"},
-            "payment_method": {"type": "string", "enum": ["cash_on_delivery", "bank_transfer"]},
+            "payment_method": {"type": "string", "description": "Exact name of a payment method configured for this workspace."},
             "notes": {"type": "string"},
         },
         ["customer_name", "customer_phone", "phone_confirmed", "items", "payment_method"],
@@ -609,7 +609,7 @@ class DatabaseTools:
             like = "%" + query.replace("%", "").replace("_", "") + "%"
             with connection() as db:
                 link = db.execute(
-                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details
+                    """select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
                        from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                        join customers c on c.id=l.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
@@ -652,7 +652,7 @@ class DatabaseTools:
             with connection() as db:
                 row = db.execute(
                     """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
-                              a.greeting,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details
+                              a.greeting,a.system_prompt,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[]'::jsonb) as payment_methods
                        from portal_agents a join customers c on c.id=a.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
@@ -666,7 +666,8 @@ class DatabaseTools:
 
     @staticmethod
     def format_agent_config(row, context=None):
-        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls", "bank_transfer_details")}
+        config = {key: row[key] for key in ("name", "company_name", "languages", "greeting", "system_prompt", "max_calls", "bank_transfer_details", "payment_methods")}
+        config["payment_methods"] = config["payment_methods"] or ([{"name": "Bank transfer", "details": config["bank_transfer_details"]}] if config["bank_transfer_details"] else [{"name": "Cash on delivery", "details": ""}])
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":
             config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
@@ -703,7 +704,7 @@ class DatabaseTools:
         if name == "send_product_image":
             return await self.send_product_image(arguments, context)
         try:
-            result = await asyncio.to_thread(self._execute, name, arguments, context)
+            result = await asyncio.to_thread(self._execute, name, arguments, context, config)
             if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
@@ -762,7 +763,7 @@ class DatabaseTools:
             sent = False
         return {"ok": sent, "product": product["name"] if sent else None}
 
-    def _execute(self, name, arguments, context):
+    def _execute(self, name, arguments, context, config):
         agent_id, customer_id = (
             (context.agent_id, context.customer_id) if context.agent_id else agent_ids()
         )
@@ -871,6 +872,8 @@ class DatabaseTools:
                     phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164) if phonenumbers.is_valid_number(number) else ""
                 except phonenumbers.NumberParseException:
                     phone = ""
+                payment_method = str(arguments.get("payment_method", "")).strip()
+                selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment_method.casefold()), None)
                 items = [
                     {
                         "name": str(item.get("name", "")).strip()[:200],
@@ -884,7 +887,7 @@ class DatabaseTools:
                     not customer
                     or not phone
                     or arguments.get("phone_confirmed") is not True
-                    or arguments.get("payment_method") not in ("cash_on_delivery", "bank_transfer")
+                    or not selected_method
                     or not items
                     or any(
                         not item["name"] or not 1 <= item["quantity"] <= 999
@@ -895,10 +898,8 @@ class DatabaseTools:
                         "ok": False,
                         "error": "Confirm the customer name and phone, item quantities, and payment method.",
                     }
-                if arguments.get("payment_method") == "bank_transfer":
-                    settings = db.execute("select bank_transfer_details from portal_notification_settings where customer_id=%s", (customer_id,)).fetchone()
-                    if not settings or not settings["bank_transfer_details"].strip():
-                        return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
+                if "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
+                    return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
                 row = db.execute(
                     """insert into portal_orders
                        (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,payment_method,notes)
@@ -917,7 +918,7 @@ class DatabaseTools:
                         customer,
                         Jsonb(items),
                         str(arguments.get("delivery_address", ""))[:1000],
-                        arguments.get("payment_method") if arguments.get("payment_method") in ("cash_on_delivery", "bank_transfer") else "",
+                        selected_method["name"],
                         str(arguments.get("notes", ""))[:2000],
                     ),
                 ).fetchone()
