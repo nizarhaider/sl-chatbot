@@ -696,13 +696,6 @@ class DatabaseTools:
 
         return await asyncio.to_thread(load)
 
-    async def product_images(self, customer_id):
-        def load():
-            with connection() as db:
-                return db.execute("""select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,image,image_type,website_image_url
-                    from portal_products where customer_id=%s and status='active' and (image is not null or website_image_url<>'') order by name limit 101""", (customer_id,)).fetchall()
-        return await asyncio.to_thread(load)
-
     async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():
             terms = search_terms(query)
@@ -727,9 +720,9 @@ class DatabaseTools:
                            select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
-                           order by name limit case when %s then 100 else 15 end
+                           order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
                          ) p),'[]'::jsonb) as products from link""",
-                    (connection_id, terms, terms, like, include_catalogue, terms, like, include_catalogue),
+                    (connection_id, terms, terms, like, include_catalogue, terms, like, terms, include_catalogue),
                 ).fetchone()
                 if not link:
                     return None
