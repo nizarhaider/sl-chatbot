@@ -55,7 +55,7 @@ from app.prompts import (
     system_prompt,
 )
 from app.store import call_state
-from app.tools import VOICE_TOOLS, DatabaseTools
+from app.tools import VOICE_TOOLS, DatabaseTools, valid_order_phone
 
 greeting_audio = {}
 prewarm_usage = None
@@ -284,8 +284,8 @@ def build_pipeline(transport, config, context, state=call_state):
         voice = None
     instant = bool(voice) and direct
     llm_config = {**config, "replicated_voice": bool(voice)}
-    if "create_order" in config.get("enabled_tools", []) and context.caller_phone:
-        llm_config["order_caller_number"] = context.caller_phone
+    if "create_order" in config.get("enabled_tools", []):
+        llm_config["order_caller_number"] = valid_order_phone(context.caller_phone)
     if serendib_agent and not context.outbound:
         try:
             number = phonenumbers.parse("+" + config.get("caller_number", ""), None)
@@ -398,7 +398,8 @@ def build_pipeline(transport, config, context, state=call_state):
             task = asyncio.create_task(notify_appointment())
             state.archive_tasks.add(task)
             task.add_done_callback(state.archive_tasks.discard)
-        state.emit(context.call_id, "tool.result", {"name": params.function_name, "result": result})
+        event_result = {"ok": result.get("ok"), "count": len(result.get("messages", []))} if params.function_name == "read_whatsapp_chat" else result
+        state.emit(context.call_id, "tool.result", {"name": params.function_name, "result": event_result})
         state.persist(context.call_id)
         await params.result_callback(result)
         if params.function_name == "end_call":
@@ -427,7 +428,12 @@ def build_pipeline(transport, config, context, state=call_state):
 
 
 async def run_agent(connection, context, ready, state=call_state, config=None, transport=None):
-    config = config or await DatabaseTools().agent_config(context)
+    tools = DatabaseTools()
+    if config:
+        history = await tools.voice_chat_history(context)
+    else:
+        config, history = await asyncio.gather(tools.agent_config(context), tools.voice_chat_history(context))
+    config = {**config, "chat_history": history}
     transport = transport or SmallWebRTCTransport(
         connection,
         TransportParams(
