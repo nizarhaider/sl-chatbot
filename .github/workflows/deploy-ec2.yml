@@ -45,7 +45,7 @@ jobs:
             ./ ubuntu@13.207.194.210:/opt/serendibai/voice-agent/
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 '/usr/local/bin/uv pip install --python /opt/serendibai/voice-agent/.venv/bin/python phonenumbers==9.0.44'
           scp -i ~/.ssh/ec2_key -o BatchMode=yes /tmp/serendib-linked-device ubuntu@13.207.194.210:/opt/serendibai/linked-device/linked-device.next
-          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'mv /opt/serendibai/linked-device/linked-device.next /opt/serendibai/linked-device/linked-device && sudo install -m 644 /opt/serendibai/voice-agent/linked-device/*.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now serendib-linked-audio.service serendib-linked-device.service serendib-linked-tunnel.service && sudo systemctl try-restart serendib-linked-audio.service serendib-linked-device.service && sudo systemctl try-restart voice-agent.service'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'mv /opt/serendibai/linked-device/linked-device.next /opt/serendibai/linked-device/linked-device && sudo install -m 644 /opt/serendibai/voice-agent/linked-device/*.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable --now serendib-linked-audio.service serendib-linked-device.service serendib-linked-tunnel.service && sudo systemctl try-restart serendib-linked-audio.service serendib-linked-device.service && sudo systemctl enable --now voice-agent.service'
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo systemctl try-restart serendib-inbound.service'
 
       - name: Verify voice runtime
