@@ -48,6 +48,58 @@ logger = logging.getLogger(__name__)
 chat_locks = {}
 
 
+def order_error_reply(code, sample):
+    language = "ta" if re.search(r"[\u0b80-\u0bff]", sample) else "si" if re.search(r"[\u0d80-\u0dff]", sample) else "en"
+    messages = {
+        "invalid_phone": {
+            "en": "That phone number did not validate. Could you give me the number again?",
+            "si": "ඔබ දුන් දුරකථන අංකය වලංගු නැහැ. කරුණාකර අංකය නැවත දෙන්න.",
+            "ta": "நீங்கள் வழங்கிய தொலைபேசி எண் சரிபார்க்கப்படவில்லை. எண்ணை மீண்டும் தர முடியுமா?",
+        },
+        "phone_unconfirmed": {
+            "en": "I have the number, but I still need to confirm it. Should I use your WhatsApp number?",
+            "si": "දුරකථන අංකය ලැබුණා, නමුත් තහවුරු කරගත යුතුයි. ඔබගේ WhatsApp අංකය භාවිතා කරන්නද?",
+            "ta": "எண் கிடைத்தது, ஆனால் உறுதிப்படுத்த வேண்டும். உங்கள் WhatsApp எண்ணைப் பயன்படுத்தலாமா?",
+        },
+        "product_missing": {
+            "en": "Which product would you like to order?",
+            "si": "ඔබට ඇණවුම් කරන්න අවශ්‍ය භාණ්ඩය කුමක්ද?",
+            "ta": "எந்தப் பொருளை ஆர்டர் செய்ய விரும்புகிறீர்கள்?",
+        },
+        "invalid_quantity": {
+            "en": "I couldn't understand the quantity. How many would you like?",
+            "si": "ප්‍රමාණය පැහැදිලි නැහැ. ඔබට කීයක් අවශ්‍යද?",
+            "ta": "அளவு தெளிவாக இல்லை. எத்தனை வேண்டும்?",
+        },
+        "payment_unavailable": {
+            "en": "That payment method isn't available here. Would you like to use a listed method or confirm payment later?",
+            "si": "එම ගෙවීම් ක්‍රමය මෙහි නැහැ. ලැයිස්තුගත ක්‍රමයක් භාවිතා කරන්නද, නැතිනම් ගෙවීම පසුව තහවුරු කරන්නද?",
+            "ta": "இந்த கட்டண முறை இங்கு இல்லை. பட்டியலிலுள்ள முறையைப் பயன்படுத்தலாமா அல்லது பின்னர் உறுதிப்படுத்தலாமா?",
+        },
+        "payment_details_missing": {
+            "en": "Bank transfer instructions aren't available yet. Would you prefer another listed method or confirm payment later?",
+            "si": "බැංකු මාරු උපදෙස් තවම සකසා නැහැ. වෙනත් ලැයිස්තුගත ක්‍රමයක් භාවිතා කරන්නද, නැතිනම් පසුව තහවුරු කරන්නද?",
+            "ta": "வங்கி பரிமாற்ற வழிமுறைகள் இன்னும் அமைக்கப்படவில்லை. வேறு பட்டியலிலுள்ள முறையைப் பயன்படுத்தலாமா அல்லது பின்னர் உறுதிப்படுத்தலாமா?",
+        },
+        "product_unavailable": {
+            "en": "I couldn't find that product in the current catalogue. Could you check its name or choose another item?",
+            "si": "එම භාණ්ඩය වත්මන් නාමාවලියේ නැහැ. නම නැවත බලන්න හෝ වෙනත් භාණ්ඩයක් තෝරන්න.",
+            "ta": "அந்தப் பொருள் தற்போதைய பட்டியலில் இல்லை. பெயரைச் சரிபார்க்கவும் அல்லது வேறு பொருளைத் தேர்ந்தெடுக்கவும்.",
+        },
+        "out_of_stock": {
+            "en": "That product is marked out of stock. Would you like to choose another item?",
+            "si": "එම භාණ්ඩය තොගයේ නැති බව පෙන්වයි. වෙනත් භාණ්ඩයක් තෝරන්න කැමතිද?",
+            "ta": "அந்தப் பொருள் கையிருப்பில் இல்லை எனக் காட்டுகிறது. வேறு பொருளைத் தேர்ந்தெடுக்க விரும்புகிறீர்களா?",
+        },
+        "insufficient_stock": {
+            "en": "The requested quantity is more than the available stock. How many would you like instead?",
+            "si": "ඔබ ඉල්ලූ ප්‍රමාණයට ප්‍රමාණවත් තොග නැහැ. ඒ වෙනුවට කීයක් අවශ්‍යද?",
+            "ta": "கேட்ட அளவுக்கு போதுமான கையிருப்பு இல்லை. அதற்கு பதிலாக எத்தனை வேண்டும்?",
+        },
+    }
+    return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
+
+
 async def query(sql, params=()):
     def execute():
         with connection() as db:
@@ -748,9 +800,9 @@ def create_bridge_app():
                             call_state.archive_tasks.add(task)
                             task.add_done_callback(call_state.archive_tasks.discard)
                     else:
-                        reply = 'மன்னிக்கவும், ஆர்டரை பதிவு செய்ய முடியவில்லை. மீண்டும் முயற்சிக்கவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'සමාවන්න, ඇණවුම සටහන් කළ නොහැකි වුණා. නැවත උත්සාහ කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Sorry, I could not place the order. Please try again.'
+                        reply = order_error_reply(placed.get('code'), previous)
                 else:
-                    reply = 'தயவுசெய்து பொருளை உறுதிப்படுத்தி, தேவைப்பட்டால் செல்லுபடியாகும் தொலைபேசி எண்ணை வழங்கவும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'කරුණාකර භාණ්ඩය තහවුරු කර, අවශ්‍ය නම් වලංගු දුරකථන අංකයක් ලබා දෙන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'I could not verify the product or phone. Please confirm the product and share a valid number if needed.'
+                    reply = 'தயவுசெய்து பொருளின் பெயரையும் வேண்டிய எண்ணிக்கையையும் தெளிவுபடுத்துங்கள்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'කරුණාකර භාණ්ඩයේ නම සහ අවශ්‍ය ප්‍රමාණය පැහැදිලි කරන්න.' if re.search(r'[\u0d80-\u0dff]', previous) else 'I could not match the product and quantity in the order request. Please clarify those details.'
             model_ms = (time.perf_counter() - model_started) * 1000
             if result.usage_metadata:
                 async def save_usage():

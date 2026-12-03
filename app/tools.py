@@ -962,40 +962,35 @@ class DatabaseTools:
                 return {"ok": True, "appointment": row}
             if name == "create_order":
                 customer = str(arguments.get("customer_name", "")).strip()[:150]
+                raw_phone = str(arguments.get("customer_phone", "")).strip()
                 try:
-                    number = phonenumbers.parse(str(arguments.get("customer_phone", "")), "LK")
-                    phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164) if phonenumbers.is_valid_number(number) else ""
+                    number = phonenumbers.parse(raw_phone, "LK")
+                    phone = phonenumbers.format_number(number, phonenumbers.PhoneNumberFormat.E164) if phonenumbers.is_valid_number(number) and not number.extension else ""
                 except phonenumbers.NumberParseException:
                     phone = ""
+                if not phone:
+                    return {"ok": False, "code": "invalid_phone", "error": "The phone number did not validate. Tell the caller it is invalid and ask them to provide it again. Do not repeat the full order summary."}
+                if arguments.get("phone_confirmed") is not True:
+                    return {"ok": False, "code": "phone_unconfirmed", "error": "The phone number has not been confirmed. Ask whether to use the caller ID or get another number."}
+                if arguments.get("order_confirmed") is not True:
+                    return {"ok": False, "code": "not_confirmed", "error": "The caller did not confirm the order. Do not place it or ask for confirmation again."}
                 payment_method = str(arguments.get("payment_method", "")).strip()
                 selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment_method.casefold()), None)
-                items = [
-                    {
-                        "name": str(item.get("name", "")).strip()[:200],
-                        "quantity": int(item.get("quantity", 1)),
-                        "details": str(item.get("details", "")).strip()[:500],
-                    }
-                    for item in arguments.get("items", [])[:50]
-                    if isinstance(item, dict)
-                ]
-                if (
-                    not phone
-                    or arguments.get("phone_confirmed") is not True
-                    or arguments.get("order_confirmed") is not True
-                    or not items
-                    or any(
-                        not item["name"] or not 1 <= item["quantity"] <= 999
-                        for item in items
-                    )
-                ):
-                    return {
-                        "ok": False,
-                        "error": "A valid confirmed phone number, catalogue product, and positive final confirmation are required.",
-                    }
+                raw_items = arguments.get("items")
+                if not isinstance(raw_items, list) or not raw_items:
+                    return {"ok": False, "code": "product_missing", "error": "No product was specified. Ask which catalogue item the caller wants."}
+                items = []
+                for item in raw_items[:50]:
+                    if not isinstance(item, dict) or not str(item.get("name", "")).strip():
+                        return {"ok": False, "code": "product_missing", "error": "The product name is missing. Ask which catalogue item the caller wants."}
+                    quantity = item.get("quantity", 1)
+                    if isinstance(quantity, bool) or not isinstance(quantity, int) or not 1 <= quantity <= 999:
+                        return {"ok": False, "code": "invalid_quantity", "error": "The quantity is invalid. Tell the caller and ask how many they want."}
+                    items.append({"name": str(item["name"]).strip()[:200], "quantity": quantity, "details": str(item.get("details", "")).strip()[:500]})
                 if payment_method and not selected_method:
-                    return {"ok": False, "error": "That payment method is not configured. Leave it blank so the team can confirm payment details."}
+                    return {"ok": False, "code": "payment_unavailable", "error": "That payment method is not configured. Tell the caller it is unavailable and offer only configured methods. Payment can be confirmed later if they prefer."}
                 if selected_method and "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
-                    return {"ok": False, "error": "Bank transfer details are not configured for this workspace."}
+                    return {"ok": False, "code": "payment_details_missing", "error": "Bank transfer is selected but its payment instructions are not configured. Explain this and ask whether they prefer another configured method or to confirm payment later."}
                 products = db.execute(
                     """select name,stock,website_in_stock from portal_products
                        where customer_id=%s and status='active' and name=any(%s)""",
@@ -1005,9 +1000,11 @@ class DatabaseTools:
                 for item in items:
                     product = products_by_name.get(item["name"])
                     if not product:
-                        return {"ok": False, "error": "That exact product is not in the active catalogue. Tell the caller you cannot confirm it and offer a team follow-up."}
-                    if product["website_in_stock"] is False or product["stock"] is not None and product["stock"] < item["quantity"]:
-                        return {"ok": False, "error": "The catalogue does not confirm enough stock. Tell the caller you cannot confirm availability and offer a team follow-up."}
+                        return {"ok": False, "code": "product_unavailable", "error": f"I could not find {item['name']} in the active catalogue. Tell the caller and ask them to check the product name or choose another item."}
+                    if product["website_in_stock"] is False:
+                        return {"ok": False, "code": "out_of_stock", "error": f"The catalogue marks {item['name']} as out of stock. Tell the caller and ask whether they want another item."}
+                    if product["stock"] is not None and product["stock"] < item["quantity"]:
+                        return {"ok": False, "code": "insufficient_stock", "error": f"The catalogue lists {product['stock']} available for {item['name']}, but the caller requested {item['quantity']}. Explain the stock limit and ask what quantity they want."}
                 row = db.execute(
                     """insert into portal_orders
                        (customer_id,agent_id,call_id,customer_phone,customer_name,items,delivery_address,payment_method,notes)

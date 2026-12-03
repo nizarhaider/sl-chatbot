@@ -2,7 +2,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 BUSINESS_SCOPE = "Stay within the business, its products, services, and customer support. Politely redirect unrelated requests without answering them."
-ORDER_SAFETY = "Use only active catalogue products and listed product facts. Never infer available sizes or colours from a model's size or from an example. If a requested option is not explicitly listed, say you cannot confirm it; offer a team follow-up only through an enabled create_ticket action, and only say it was passed on after that action succeeds. For missing or contradictory knowledge, say you cannot verify it. Never invent facts or promise a follow-up without a saved ticket."
+ORDER_SAFETY = "Use only active catalogue products and listed product facts. Never infer available sizes or colours from a model's size or from an example. If a requested option is not explicitly listed, say you cannot confirm it; offer a team follow-up only through an enabled create_ticket action, and only say it was passed on after that action succeeds. For missing or contradictory knowledge, say you cannot verify it. When a tool returns an error, explain its specific reason in the caller's language and ask only for the correction needed; do not repeat the full order summary or ask for confirmation again unless the caller changes the order. Never invent facts or promise a follow-up without a saved ticket."
 
 
 def shared_persona(agent_config):
