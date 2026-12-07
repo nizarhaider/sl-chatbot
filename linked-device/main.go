@@ -434,11 +434,17 @@ func main() {
 			return
 		}
 		req, err := http.NewRequestWithContext(r.Context(), http.MethodPost, "http://127.0.0.1:8098/import-website", http.MaxBytesReader(w, r.Body, 1024))
-		if err != nil { http.Error(w, "Import unavailable", http.StatusBadGateway); return }
+		if err != nil {
+			http.Error(w, "Import unavailable", http.StatusBadGateway)
+			return
+		}
 		req.Header.Set("Authorization", r.Header.Get("Authorization"))
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := http.DefaultClient.Do(req)
-		if err != nil { http.Error(w, "Import unavailable", http.StatusBadGateway); return }
+		if err != nil {
+			http.Error(w, "Import unavailable", http.StatusBadGateway)
+			return
+		}
 		defer resp.Body.Close()
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(resp.StatusCode)
@@ -666,11 +672,15 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		text = strings.TrimSpace(event.Message.GetExtendedTextMessage().GetText())
 	}
 	image := event.Message.GetImageMessage()
+	audio := event.Message.GetAudioMessage()
 	if text == "" && image != nil {
 		text = strings.TrimSpace(image.GetCaption())
 		if text == "" {
 			text = "[Photo attached]"
 		}
+	}
+	if text == "" && audio != nil {
+		text = "[Voice note attached]"
 	}
 	if text == "" {
 		return
@@ -714,10 +724,16 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
 		return
 	}
-	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil), "sender_phone": phone}
+	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil), "audio_attached": strconv.FormatBool(audio != nil), "sender_phone": phone}
 	if image != nil && image.GetFileLength() <= 5_000_000 {
 		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
 			payloadData["image"] = base64.StdEncoding.EncodeToString(data)
+		}
+	}
+	if audio != nil && audio.GetFileLength() <= 10_000_000 {
+		if data, err := client.Download(ctx, audio); err == nil && len(data) <= 10_000_000 {
+			payloadData["audio"] = base64.StdEncoding.EncodeToString(data)
+			payloadData["audio_type"] = audio.GetMimetype()
 		}
 	}
 	payload, err := json.Marshal(payloadData)
@@ -742,11 +758,17 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		log.Printf("slow WhatsApp reply request for connection %s: %v", id, elapsed)
 	}
 	var result struct {
-		Reply string `json:"reply"`
+		Reply         string `json:"reply"`
+		Transcription string `json:"transcription"`
 	}
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&result) != nil {
 		log.Printf("chat reply failed for connection %s: status=%d", id, response.StatusCode)
 		return
+	}
+	if result.Transcription != "" {
+		if _, err := m.db.Exec(requestCtx, `update portal_messages set body=$3 where connection_id=$1 and provider_message_id=$2`, id, messageID, result.Transcription); err != nil {
+			log.Printf("voice note transcript could not be saved for connection %s: %v", id, err)
+		}
 	}
 	if reply := strings.TrimSpace(result.Reply); reply != "" {
 		if m.manualChat(ctx, id, client, event.Info.Chat) {

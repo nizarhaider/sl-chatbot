@@ -779,6 +779,8 @@ class DatabaseTools:
         def load():
             terms = search_terms(query)
             like = "%" + query.replace("%", "").replace("_", "") + "%"
+            size_query = bool(re.search(r'\b(size|sizes|sizing|measurement|measurements|waist|bust|hip|chest|shoulder|fit|xs|small|medium|large|xl)\b', query, re.IGNORECASE))
+            size_chart_name = "%size chart%"
             with connection() as db:
                 link = db.execute(
                     """with link as (
@@ -792,7 +794,7 @@ class DatabaseTools:
                          coalesce((select jsonb_agg(jsonb_build_object('id',k.id,'name',k.name,'content',k.content,'image_type',k.image_type,'image',k.image) order by k.rank desc) from (
                            select id,name,left(content,100000) as content,image_type,encode(image,'base64') as image,ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
                            from portal_documents where customer_id=link.customer_id::uuid
-                           and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
+                           and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s or (%s and lower(link.company_name)='isavra' and lower(name) like %s))
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
@@ -801,7 +803,7 @@ class DatabaseTools:
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
                          ) p),'[]'::jsonb) as products from link""",
-                    (connection_id, terms, terms, like, include_catalogue, terms, like, terms, include_catalogue),
+                    (connection_id, terms, terms, like, size_query, size_chart_name, include_catalogue, terms, like, terms, include_catalogue),
                 ).fetchone()
                 if not link:
                     return None
