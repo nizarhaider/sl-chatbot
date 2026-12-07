@@ -8,7 +8,7 @@ import logging
 import os
 import re
 import time
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
 
@@ -671,14 +671,31 @@ def create_bridge_app():
                     logger.exception('Notification retry failed')
                 await asyncio.sleep(10)
 
+    async def refresh_catalogue():
+        while True:
+            try:
+                with connection() as db:
+                    rows = db.execute("""select c.id::text,c.website_url from customers c
+                        where lower(c.business_name)='isavra' and c.website_url<>''
+                        and extract(hour from now() at time zone 'Asia/Colombo') >= 3
+                        and not exists (select 1 from portal_events e where e.customer_id=c.id
+                            and e.action='catalogue.website_refresh'
+                            and (e.created_at at time zone 'Asia/Colombo')::date=(now() at time zone 'Asia/Colombo')::date)""").fetchall()
+                for row in rows:
+                    await DatabaseTools().import_website(row['id'], row['website_url'])
+            except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error):
+                logger.exception('Daily catalogue refresh failed')
+            await asyncio.sleep(3600)
+
     @asynccontextmanager
     async def bridge_lifespan(app):
         app.state.chat_client = genai.Client(api_key=os.environ['GEMINI_API_KEY'])
         retries = asyncio.create_task(retry_notifications())
+        catalogue = asyncio.create_task(refresh_catalogue())
         yield
         retries.cancel()
-        with suppress(asyncio.CancelledError):
-            await retries
+        catalogue.cancel()
+        await asyncio.gather(retries, catalogue, return_exceptions=True)
         await app.state.chat_client.aio.aclose()
         await call_state.close()
         close_pool()

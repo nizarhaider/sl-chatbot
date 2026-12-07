@@ -637,6 +637,7 @@ class DatabaseTools:
                          0 if p["available"] is False else None, source_id, image_url, p["available"]))
                 if complete:
                     db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
+                db.execute("insert into portal_events(customer_id,action,detail) values(%s,'catalogue.website_refresh',%s)", (customer_id, f"{len(products)} products from {source}"))
                 return {"count": len(products), "source": source, "complete": complete}
         return await asyncio.to_thread(save)
 
@@ -753,10 +754,13 @@ class DatabaseTools:
                 variants = current.get("variations")
                 if not isinstance(variants, list) or not variants or len(variants) > 50:
                     return
-                details = await asyncio.gather(*(fetch(v["id"]) for v in variants))
+                body, kind, final = await public_get(urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"parent": product["website_id"], "type": "variation", "per_page": 100}))
+                if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in kind.lower():
+                    raise ValueError("Invalid variant response")
+                details = {str(item["id"]): item for item in json.loads(body) if isinstance(item, dict) and item.get("id")}
                 product["variant_stock"] = [
-                    {"options": v.get("attributes"), "in_stock": d.get("is_in_stock") if isinstance(d.get("is_in_stock"), bool) else None}
-                    for v, d in zip(variants, details)
+                    {"options": v.get("attributes"), "in_stock": details.get(str(v["id"]), {}).get("is_in_stock")}
+                    for v in variants
                 ]
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError, KeyError):
             logger.warning("Live product stock lookup failed")
@@ -881,6 +885,12 @@ class DatabaseTools:
             return await self.send_product_image(arguments, context)
         try:
             result = await asyncio.to_thread(self._execute, name, arguments, context, config)
+            if name == "search_products":
+                website = await self.website_url(context.customer_id)
+                rows = result.get("results", [])
+                await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
+                if not rows and website:
+                    result["website"] = await self.website_search(website, str(arguments.get("query", "")))
             if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
@@ -976,19 +986,20 @@ class DatabaseTools:
                 else:
                     if query.strip() == "*":
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                            """select name,sku,description,category,unit,price,currency,stock,status,website_id,website_in_stock,(image is not null or website_image_url<>'') as image_available
                                from portal_products where customer_id=%s and status='active'
                                order by updated_at desc""",
                             (customer_id,),
                         ).fetchall()
                     else:
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,currency,stock,status,website_in_stock,(image is not null or website_image_url<>'') as image_available
+                            """select name,sku,description,category,unit,price,currency,stock,status,website_id,website_in_stock,(image is not null or website_image_url<>'') as image_available
                                from portal_products where customer_id=%s and status='active'
                                and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                     @@ websearch_to_tsquery('simple',%s) or name ilike %s)
+                               order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc
                                limit 15""",
-                            (customer_id, terms, like),
+                            (customer_id, terms, like, terms),
                         ).fetchall()
                     for row in rows:
                         if row["price"] is not None:
