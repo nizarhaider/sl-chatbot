@@ -34,6 +34,20 @@ jobs:
           chmod 600 ~/.ssh/ec2_key
           printf '%s\n' '13.207.194.210 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbPz7iUsRQYlcb36RgLnK71FWyZ+IIioep7eq8clRwj' >> ~/.ssh/known_hosts
 
+      - name: Sync bridge secret
+        env:
+          LINKED_BRIDGE_SECRET: ${{ secrets.LINKED_BRIDGE_SECRET }}
+        run: |
+          test -n "$LINKED_BRIDGE_SECRET"
+          remote_code='import pathlib,sys
+          secret=sys.stdin.readline().strip()
+          for name in ("/opt/serendibai/voice-agent/.env", "/opt/serendibai/linked-device/bridge.env", "/opt/serendibai/inbound.env"):
+              path=pathlib.Path(name)
+              lines=[line for line in path.read_text().splitlines() if not line.startswith("LINKED_BRIDGE_SECRET=")]
+              path.write_text("\n".join(lines+["LINKED_BRIDGE_SECRET="+secret])+"\n")
+              path.chmod(0o600)'
+          printf '%s\n' "$LINKED_BRIDGE_SECRET" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 "sudo python3 -c '$remote_code'"
+
       - name: Sync code and restart
         run: |
           rsync -az --delete \
