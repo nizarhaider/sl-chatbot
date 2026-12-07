@@ -789,8 +789,8 @@ class DatabaseTools:
                            where l.id=%s and l.enabled and l.message_replies_enabled and a.status<>'archived'
                        )
                        select link.*,
-                         coalesce((select jsonb_agg(jsonb_build_object('id',k.id,'name',k.name,'content',k.content) order by k.rank desc) from (
-                           select id,name,left(content,100000) as content,ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
+                         coalesce((select jsonb_agg(jsonb_build_object('id',k.id,'name',k.name,'content',k.content,'image_type',k.image_type,'image',k.image) order by k.rank desc) from (
+                           select id,name,left(content,100000) as content,image_type,encode(image,'base64') as image,ts_rank(to_tsvector('simple',content),websearch_to_tsquery('simple',%s)) as rank
                            from portal_documents where customer_id=link.customer_id::uuid
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by rank desc limit 5
