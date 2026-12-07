@@ -782,7 +782,7 @@ class DatabaseTools:
             with connection() as db:
                 link = db.execute(
                     """with link as (
-                           select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
+                           select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.business_name as company_name,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
                            from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                            join customers c on c.id=l.customer_id
                            left join portal_notification_settings s on s.customer_id=c.id
