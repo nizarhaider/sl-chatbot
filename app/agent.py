@@ -67,13 +67,12 @@ def greeting_key(text):
 
 
 def agent_settings(agent_config, lead_discovery=False):
-    replicated = bool(agent_config.get("replicated_voice"))
     return GeminiLiveLLMService.Settings(
         model=GEMINI_LIVE_MODEL,
         voice=agent_config.get("voice", DEFAULT_VOICE),
         language=LANGUAGE_CODE,
         system_instruction=system_prompt(agent_config, lead_discovery),
-        vad=GeminiVADParams(disabled=False, silence_duration_ms=600 if replicated else None),
+        vad=GeminiVADParams(disabled=False, silence_duration_ms=600),
     )
 
 

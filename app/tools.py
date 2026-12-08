@@ -886,13 +886,17 @@ class DatabaseTools:
         if name == "send_product_image":
             return await self.send_product_image(arguments, context)
         try:
-            result = await asyncio.to_thread(self._execute, name, arguments, context, config)
             if name == "search_products":
-                website = await self.website_url(context.customer_id)
+                result, website = await asyncio.gather(
+                    asyncio.to_thread(self._execute, name, arguments, context, config),
+                    self.website_url(context.customer_id),
+                )
                 rows = result.get("results", [])
                 await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
                 if not rows and website:
                     result["website"] = await self.website_search(website, str(arguments.get("query", "")))
+            else:
+                result = await asyncio.to_thread(self._execute, name, arguments, context, config)
             if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
