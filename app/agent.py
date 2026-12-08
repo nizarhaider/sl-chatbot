@@ -345,7 +345,7 @@ def build_pipeline(transport, config, context, state=call_state):
                 properties=FunctionCallResultProperties(is_final=False, run_llm=True),
             )
 
-        pending = asyncio.create_task(waiting_update()) if params.function_name in ("search_products", "search_knowledge", "send_product_image", "send_whatsapp_message") else None
+        pending = asyncio.create_task(waiting_update()) if params.function_name in ("search_products", "search_knowledge", "send_product_image", "send_knowledge_image", "send_whatsapp_message") else None
         try:
             result = await DatabaseTools().execute(params.function_name, params.arguments, context)
         finally:

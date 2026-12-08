@@ -32,7 +32,7 @@ from app.config import (
 )
 
 logger = logging.getLogger(__name__)
-STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "read_whatsapp_chat", "end_call")
+STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "send_knowledge_image", "read_whatsapp_chat", "end_call")
 _pool = None
 _pool_lock = Lock()
 
@@ -248,6 +248,12 @@ VOICE_TOOLS = [
         "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
         {"product_name": {"type": "string"}},
         ["product_name"],
+    ),
+    FunctionSchema(
+        "send_knowledge_image",
+        "Send a saved knowledge image as a WhatsApp photo. Use the exact document name from search_knowledge.",
+        {"name": {"type": "string"}},
+        ["name"],
     ),
     FunctionSchema("end_call", "End the call after saying goodbye.", {}, []),
 ]
@@ -885,6 +891,18 @@ class DatabaseTools:
             return {"ok": sent}
         if name == "send_product_image":
             return await self.send_product_image(arguments, context)
+        if name == "send_knowledge_image":
+            def load_image():
+                with connection() as db:
+                    return db.execute(
+                        "select image,image_type from portal_documents where customer_id=%s and lower(name)=lower(%s) and image is not null limit 1",
+                        (context.customer_id, str(arguments.get("name", ""))[:200]),
+                    ).fetchone()
+            image = await asyncio.to_thread(load_image)
+            if not image:
+                return {"ok": False, "error": "The requested image is unavailable."}
+            sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, "", bytes(image["image"]), image["image_type"] or "image/jpeg", context.connection_id)
+            return {"ok": sent}
         try:
             if name == "search_products":
                 result, website = await asyncio.gather(
@@ -978,7 +996,7 @@ class DatabaseTools:
                 like = "%" + query.replace("%", "").replace("_", "") + "%"
                 if name == "search_knowledge":
                     rows = db.execute(
-                        """select id,name,left(content,100000) as content
+                        """select id,name,left(content,100000) as content,(image is not null) as image_available
                            from portal_documents where customer_id=%s
                            and (to_tsvector('simple',content) @@ websearch_to_tsquery('simple',%s)
                                 or name ilike %s)
