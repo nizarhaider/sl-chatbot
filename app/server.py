@@ -719,15 +719,14 @@ def create_bridge_app():
                 with connection() as db:
                     rows = db.execute("""select c.id::text,c.website_url from customers c
                         where lower(c.business_name)='isavra' and c.website_url<>''
-                        and extract(hour from now() at time zone 'Asia/Colombo') >= 3
                         and not exists (select 1 from portal_events e where e.customer_id=c.id
                             and e.action='catalogue.website_refresh'
-                            and (e.created_at at time zone 'Asia/Colombo')::date=(now() at time zone 'Asia/Colombo')::date)""").fetchall()
+                            and e.created_at > now() - interval '5 minutes')""").fetchall()
                 for row in rows:
                     await DatabaseTools().import_website(row['id'], row['website_url'])
             except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error):
-                logger.exception('Daily catalogue refresh failed')
-            await asyncio.sleep(3600)
+                logger.exception('Catalogue refresh failed')
+            await asyncio.sleep(60)
 
     @asynccontextmanager
     async def bridge_lifespan(app):
@@ -857,9 +856,10 @@ def create_bridge_app():
         elif not selected and len(products) == 1:
             selected = products
         for product in products:
-            if product.get('website_id'):
+            if product.get('website_id') and not product.get('stock_fresh'):
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
+        selected = [p for p in selected if p.get('website_id') and not p.get('stock_fresh')]
         if link.get('website_url') and selected and (has_image or stock_request):
             checking = await localize_chat_reply(request.app.state.chat_client, 'Please give me a moment to check availability.', history, text)
             await whatsapp_api.send_linked_text(connection_id, recipient, checking)
