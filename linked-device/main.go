@@ -105,7 +105,7 @@ func (m *manager) run(ctx context.Context, id string) {
 		m.status(id, "error", "", "Cannot load session", 0)
 		return
 	}
-	client := whatsmeow.NewClient(device, waLog.Noop)
+	client := whatsmeow.NewClient(device, waLog.Stdout("WhatsApp", "WARN", false))
 	client.EmitLabelEventsOnFullSync = true
 	m.mu.Lock()
 	if session := m.sessions[id]; session != nil {
