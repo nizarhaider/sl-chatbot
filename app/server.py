@@ -828,7 +828,7 @@ def create_bridge_app():
                         where lower(c.business_name)='isavra' and c.website_url<>''
                         and not exists (select 1 from portal_events e where e.customer_id=c.id
                             and e.action='catalogue.website_refresh'
-                            and e.created_at > now() - interval '5 minutes')""").fetchall()
+                            and e.created_at > now() - interval '1 day')""").fetchall()
                 for row in rows:
                     await DatabaseTools().import_website(row['id'], row['website_url'])
             except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error):
