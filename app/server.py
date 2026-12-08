@@ -153,6 +153,51 @@ def order_error_reply(code, sample):
     return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
 
 
+def confirmed_summary_order(history, text, products, methods, caller_phone):
+    answer = re.sub(r"[^\w\s]", "", text.casefold()).strip()
+    if answer not in {"ow", "oww", "hari", "yes", "yes please", "yep", "ok", "okay", "confirm", "ඔව්", "ஆம்"}:
+        return None
+    previous = history[-1]["text"] if history and history[-1]["role"] == "model" else ""
+    if not re.search(r"\border summary\b", previous, re.IGNORECASE) or not re.search(r"\b(confirm|place)\b|කරලා|කරන්නද", previous, re.IGNORECASE):
+        return None
+
+    def field(label):
+        match = re.search(rf"^\s*[-•]?\s*{label}\s*:\s*(.+?)\s*$", previous, re.IGNORECASE | re.MULTILINE)
+        return match.group(1).strip() if match else ""
+
+    product_line = field("Item")
+    quantity_text = field("Quantity")
+    try:
+        quantity = int(quantity_text or "1")
+    except ValueError:
+        return None
+    if not product_line or quantity < 1:
+        return None
+    matches = [product for product in products if product.get("name") and product["name"].casefold() in product_line.casefold()]
+    if len(matches) != 1:
+        return None
+    product = matches[0]
+    details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
+    delivery_method = field("Fulfillment").casefold()
+    address = field("Delivery Address")
+    payment = field("Payment Method")
+    configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
+    if delivery_method not in ("delivery", "pickup") or (delivery_method == "delivery" and not address) or not configured:
+        return None
+    phone = valid_order_phone(field("Contact Number")) if field("Contact Number") else caller_phone
+    if not phone:
+        return None
+    return {
+        "confirmed": True,
+        "customer_name": field("Name"),
+        "customer_phone": phone,
+        "payment_method": configured["name"],
+        "delivery_method": delivery_method,
+        "delivery_address": address,
+        "items": [{"name": product["name"], "quantity": quantity, "details": details}],
+    }
+
+
 async def query(sql, params=()):
     def execute():
         with connection() as db:
@@ -929,6 +974,8 @@ def create_bridge_app():
                     reply = 'Samawenna, me welawe eka check karanna bari una. Karunakara oyage prashnaya aye ewanna.'
                 return {'reply': reply, 'transcription': transcription}
             order = response.get('order')
+            if can_order:
+                order = confirmed_summary_order(history, text, products, link.get('payment_methods') or [], caller_phone) or order
             localize_reply = False
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
                 localize_reply = True
