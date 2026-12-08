@@ -859,7 +859,9 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            instructions.append('For an order, first verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the address. Ask which configured payment method they prefer. For Isavra pickup, record Kiribathgoda. Collect these before asking for confirmation. Summarize products, sizes, quantities, fulfillment and payment, then ask once to place it. Only save after clear confirmation. Never claim success before saving.')
+            sender_phone = str(body.get('sender_phone', ''))
+            caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
+            instructions.append(f"For an order, use the customer's supplied contact number, or their WhatsApp number {caller_phone} if available. If neither is available, ask for a contact number. Include the actual number in the order summary for the customer to confirm; never invent one. First verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the address. Offer the configured payment methods and ask which they prefer. For Isavra pickup, record Kiribathgoda. Collect these before asking for confirmation. Summarize products, sizes, quantities, contact number, fulfillment and payment, then ask once to place it. Only save after clear confirmation. Never claim success before saving.")
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
