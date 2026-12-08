@@ -851,12 +851,18 @@ def create_bridge_app():
         selected = [p for p in products if p.get('website_id') and p['name'].casefold() in search_context.casefold()]
         if recent and recent.get('website_id') and recent not in selected:
             selected.append(recent)
-        if not selected and len(products) == 1:
+        stock_request = bool(re.search(r'\b(stock|available|availability|thiyenawada|thiyenawa|tiyenawada)\b|තොග|இருப்பு', text, re.IGNORECASE))
+        if has_image or stock_request:
+            selected = products[:15]
+        elif not selected and len(products) == 1:
             selected = products
         for product in products:
             if product.get('website_id'):
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
+        if link.get('website_url') and selected and (has_image or stock_request):
+            checking = await localize_chat_reply(request.app.state.chat_client, 'Please give me a moment to check availability.', history, text)
+            await whatsapp_api.send_linked_text(connection_id, recipient, checking)
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id')))
         if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
