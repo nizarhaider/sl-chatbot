@@ -324,6 +324,11 @@ func (m *manager) handleCall(ctx context.Context, id string, client *whatsmeow.C
 }
 func main() {
 	ctx := context.Background()
+	version, err := whatsmeow.GetLatestVersion(ctx, &http.Client{Timeout: 15 * time.Second})
+	if err != nil {
+		log.Fatalf("Unable to fetch WhatsApp version: %v", err)
+	}
+	store.SetWAVersion(*version)
 	if os.Getenv("DATABASE_URL") == "" || os.Getenv("LINKED_BRIDGE_SECRET") == "" {
 		log.Fatal("Missing configuration")
 	}
