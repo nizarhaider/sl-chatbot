@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import wave
+from pathlib import Path
 
 import httpx
 import phonenumbers
@@ -17,6 +18,7 @@ from pipecat.frames.frames import (
     FunctionCallResultProperties,
     LLMMessagesAppendFrame,
     LLMRunFrame,
+    OutputAudioRawFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -120,6 +122,26 @@ class LiveSpeechFilter(FrameProcessor):
             frame, (TTSAudioRawFrame, TTSStartedFrame, TTSStoppedFrame, TTSTextFrame)
         ):
             return
+        await self.push_frame(frame, direction)
+
+
+class RecordingDisclosureProcessor(FrameProcessor):
+    def __init__(self):
+        super().__init__()
+        path = Path(__file__).with_name("assets") / "recording-disclosure.wav"
+        with wave.open(str(path), "rb") as disclosure:
+            self.audio = disclosure.readframes(disclosure.getnframes())
+            self.sample_rate = disclosure.getframerate()
+            self.channels = disclosure.getnchannels()
+            if disclosure.getsampwidth() != 2:
+                raise ValueError("Recording disclosure must use 16-bit PCM")
+        self.played = False
+
+    async def process_frame(self, frame, direction):
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM and isinstance(frame, OutputAudioRawFrame) and not self.played:
+            self.played = True
+            await self.push_frame(OutputAudioRawFrame(self.audio, self.sample_rate, self.channels))
         await self.push_frame(frame, direction)
 
 
@@ -323,6 +345,8 @@ def build_pipeline(transport, config, context, state=call_state):
                 ),
             ),
         ])
+    if config.get("company_name", "").casefold().startswith("isavra"):
+        processors.append(RecordingDisclosureProcessor())
     processors.extend([transport.output(), recording, assistant])
     worker = PipelineWorker(
         Pipeline(processors),
@@ -335,6 +359,7 @@ def build_pipeline(transport, config, context, state=call_state):
         enable_rtvi=False,
         idle_timeout_secs=None,
     )
+    manual_handover = {"pending": False}
 
     async def execute(params):
         state.emit(context.call_id, "tool.call", {"name": params.function_name, "arguments": params.arguments})
@@ -352,25 +377,10 @@ def build_pipeline(transport, config, context, state=call_state):
             if pending:
                 pending.cancel()
         if params.function_name == "create_order" and result.get("ok") and result.get("order", {}).pop("created", False):
+            manual_handover["pending"] = bool(context.connection_id and context.peer_jid)
             async def notify_order():
                 try:
                     async with httpx.AsyncClient(timeout=30) as client:
-                        if context.connection_id and context.peer_jid:
-                            try:
-                                for delay in (0, 2, 5):
-                                    if delay:
-                                        await asyncio.sleep(delay)
-                                    labeled = await client.post(
-                                        "http://127.0.0.1:8099/mark-manual",
-                                        headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
-                                        json={"connection": context.connection_id, "peer": context.peer_jid},
-                                    )
-                                    if labeled.is_success:
-                                        break
-                                if not labeled.is_success:
-                                    logging.getLogger(__name__).error("Could not label order chat as Manual")
-                            except httpx.HTTPError:
-                                logging.getLogger(__name__).exception("Could not label order chat as Manual")
                         response = await client.post(
                             "https://portal.serendibai.lk/api/order-notification",
                             headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
@@ -402,6 +412,17 @@ def build_pipeline(transport, config, context, state=call_state):
         state.persist(context.call_id)
         await params.result_callback(result)
         if params.function_name == "end_call":
+            if manual_handover["pending"]:
+                try:
+                    async with httpx.AsyncClient(timeout=8) as client:
+                        labeled = await client.post(
+                            "http://127.0.0.1:8099/mark-manual",
+                            headers={"Authorization": f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
+                            json={"connection": context.connection_id, "peer": context.peer_jid},
+                        )
+                        labeled.raise_for_status()
+                except httpx.HTTPError:
+                    logging.getLogger(__name__).exception("Could not hand the order chat to Manual after the call goodbye")
             await worker.stop_when_done()
 
     for tool in enabled:

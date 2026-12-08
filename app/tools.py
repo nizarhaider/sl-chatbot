@@ -129,7 +129,7 @@ def optimize_whatsapp_image(content, content_type):
         return content, content_type
 
 
-def product_share_caption(name, price, currency, description, url):
+def product_share_caption(name, price, regular_price, currency, description, url):
     options = []
     details = []
     for raw_line in html.unescape(re.sub(r"<[^>]*>", " ", str(description or ""))).splitlines():
@@ -147,9 +147,15 @@ def product_share_caption(name, price, currency, description, url):
         formatted_price = f"{float(price):,.2f}".rstrip("0").rstrip(".") if price not in (None, "") else ""
     except (TypeError, ValueError):
         formatted_price = str(price or "").strip()
+    try:
+        formatted_regular = f"{float(regular_price):,.2f}".rstrip("0").rstrip(".") if regular_price not in (None, "") and float(regular_price) > float(price) else ""
+    except (TypeError, ValueError):
+        formatted_regular = ""
     summary = ", ".join(details[:2])[:180]
     option_text = "; ".join(dict.fromkeys(options[:4]))
-    return "\n\n".join(part for part in (str(name).strip(), f"{currency} {formatted_price}".strip() if formatted_price else "", summary, f"Options: {option_text}" if option_text else "", url) if part)
+    price_text = f"Sale price: {currency} {formatted_price}" if formatted_regular else f"{currency} {formatted_price}" if formatted_price else ""
+    regular_text = f"Regular price: {currency} {formatted_regular}" if formatted_regular else ""
+    return "\n\n".join(part for part in (str(name).strip(), regular_text, price_text, summary, f"Options: {option_text}" if option_text else "", url) if part)
 
 
 @dataclass
@@ -523,12 +529,14 @@ class DatabaseTools:
                     prices = p.get("prices") or {}
                     raw = prices.get("price")
                     price = int(raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if raw not in (None, "") else None
+                    regular_raw = prices.get("regular_price")
+                    regular_price = int(regular_raw) / 10 ** int(prices.get("currency_minor_unit", 2)) if regular_raw not in (None, "") else price
                     images = p.get("images") or []
                     options = [f"{a['name']}: {', '.join(str(t['name']) for t in a.get('terms', []) if isinstance(t, dict) and t.get('name'))}" for a in p.get("attributes", []) if isinstance(a, dict) and a.get("name") and a.get("terms")]
                     description = p.get("description") or ""
                     if options:
                         description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
-                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": description, "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "currency": prices.get("currency_code") or "", "image": images[0].get("src", "") if images else "", "available": p.get("is_in_stock"), "variations": p.get("variations")})
+                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": description, "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "regular_price": regular_price, "currency": prices.get("currency_code") or "", "image": images[0].get("src", "") if images else "", "available": p.get("is_in_stock"), "variations": p.get("variations")})
                 if len(batch) < 100:
                     break
                 batch = await read_json(woo_url + "?" + urlencode({"per_page": 100, "page": page + 1}))
@@ -548,13 +556,15 @@ class DatabaseTools:
                     values = {str(v.get("price")) for v in variants if isinstance(v, dict) and v.get("price") not in (None, "")}
                     value = next(iter(values)) if len(values) == 1 else ""
                     price = value if re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", value) and re.fullmatch(r"[A-Z]{3}", str(currency)) else None
+                    regular_values = {str(v.get("compare_at_price")) for v in variants if isinstance(v, dict) and v.get("compare_at_price") not in (None, "")}
+                    regular_price = next(iter(regular_values)) if len(regular_values) == 1 and re.fullmatch(r"\d{1,12}(?:\.\d{1,2})?", next(iter(regular_values))) else price
                     availability = [v.get("available") for v in variants if isinstance(v, dict) and isinstance(v.get("available"), bool)]
                     images = p.get("images") or []
                     options = [f"{option.get('name')}: {', '.join(dict.fromkeys(str(v.get(f'option{i}')) for v in variants if isinstance(v, dict) and v.get(f'option{i}') not in (None, '')))}" for i, option in enumerate(p.get("options") or [], 1) if isinstance(option, dict) and option.get("name") and any(isinstance(v, dict) and v.get(f"option{i}") not in (None, "") for v in variants)]
                     description = p.get("body_html") or ""
                     if options:
                         description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
-                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": description, "category": p.get("product_type") or "Product", "price": price, "currency": currency, "image": images[0].get("src", "") if images else "", "available": any(availability) if availability else None})
+                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": description, "category": p.get("product_type") or "Product", "price": price, "regular_price": regular_price, "currency": currency, "image": images[0].get("src", "") if images else "", "available": any(availability) if availability else None})
                 if len(batch) < 250:
                     break
                 result = await read_json(shop_url + "?" + urlencode({"limit": 250, "page": page + 1}))
@@ -615,7 +625,7 @@ class DatabaseTools:
                     if (urlsplit(product_url).hostname or "").lower().removeprefix("www.") != domain:
                         product_url = url
                     key = hashlib.sha256((product_url + "\n" + item["name"]).encode()).hexdigest()
-                    products.append({"id": "structured:" + key, "name": item["name"], "sku": str(product.get("sku") or ""), "description": item["description"], "category": "Product", "price": price, "currency": item["currency"], "image": item["image_url"], "available": True if availability == "InStock" else False if availability == "OutOfStock" else None})
+                    products.append({"id": "structured:" + key, "name": item["name"], "sku": str(product.get("sku") or ""), "description": item["description"], "category": "Product", "price": price, "regular_price": price, "currency": item["currency"], "image": item["image_url"], "available": True if availability == "InStock" else False if availability == "OutOfStock" else None})
         if source == "WooCommerce":
             variants = {}
             for page_number in range(1, 102):
@@ -649,14 +659,14 @@ class DatabaseTools:
                     if urlsplit(image_url).scheme not in ("http", "https"):
                         image_url = ""
                     description = html.unescape(re.sub(r"<[^>]*>", " ", str(p["description"])))[:5000]
-                    db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,currency,stock,status,website_id,website_image_url,website_in_stock,website_variant_stock,website_stock_checked_at)
-                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,'active',%s,%s,%s,%s::jsonb,now())
+                    db.execute("""insert into portal_products(customer_id,name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_image_url,website_in_stock,website_variant_stock,website_stock_checked_at)
+                        values(%s,%s,%s,%s,%s,'unit',%s,%s,%s,%s,'active',%s,%s,%s,%s::jsonb,now())
                         on conflict(customer_id,website_id) where website_id is not null do update set
                         name=excluded.name,sku=excluded.sku,description=excluded.description,category=excluded.category,
-                        price=excluded.price,currency=excluded.currency,stock=excluded.stock,status=excluded.status,
+                        price=excluded.price,regular_price=excluded.regular_price,currency=excluded.currency,stock=excluded.stock,status=excluded.status,
                         website_image_url=excluded.website_image_url,website_in_stock=excluded.website_in_stock,website_variant_stock=excluded.website_variant_stock,website_stock_checked_at=excluded.website_stock_checked_at,image=null,image_type=null,updated_at=now()""",
                         (customer_id, html.unescape(str(p["name"]))[:200], str(p["sku"] or "")[:100], description,
-                         str(p["category"] or "Product")[:100], p["price"], str(p["currency"] or "")[:10],
+                         str(p["category"] or "Product")[:100], p["price"], p.get("regular_price", p["price"]), str(p["currency"] or "")[:10],
                          0 if p["available"] is False else None, source_id, image_url, p["available"], json.dumps(p.get("variant_stock"))))
                 if complete:
                     db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
@@ -725,7 +735,7 @@ class DatabaseTools:
                     """select direction,left(body,1000) as body from portal_messages
                        where customer_id=%s and connection_id is not distinct from %s
                        and contact_phone=any(%s) and direction in ('inbound','outbound')
-                       and status in ('received','sent') and created_at>now()-interval '7 days'
+                       and status in ('received','sent') and created_at>now()-interval '2 days'
                        order by created_at desc,id desc limit 12""",
                     (context.customer_id, context.connection_id or None, [peer] if context.connection_id else [peer, "+" + peer]),
                 ).fetchall()
@@ -742,6 +752,7 @@ class DatabaseTools:
                     """select direction,body from portal_messages
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
+                         and created_at>now()-interval '2 days'
                        order by created_at desc,id desc limit 12""",
                     (connection_id, phone, exclude_message_id),
                 ).fetchall()
@@ -771,6 +782,14 @@ class DatabaseTools:
 
         try:
             current = await fetch(product["website_id"])
+            prices = current.get("prices") or {}
+            precision = int(prices.get("currency_minor_unit", 2))
+            for field in ("price", "regular_price"):
+                raw = prices.get(field)
+                if raw not in (None, ""):
+                    product[field] = int(raw) / 10**precision
+            if product.get("regular_price") in (None, 0):
+                product["regular_price"] = product.get("price")
             if isinstance(current.get("is_in_stock"), bool):
                 product["website_in_stock"] = current["is_in_stock"]
             if current.get("type") == "variable":
@@ -792,7 +811,7 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                    """select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
+                    """select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
                        from portal_products where customer_id=%s and status='active' and length(name)>3 and position(lower(name) in lower(%s))>0 order by length(name) desc limit 1""",
                     (customer_id, history),
                 ).fetchone()
@@ -821,7 +840,7 @@ class DatabaseTools:
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
-                           select name,sku,left(description,1000) as description,category,unit,price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
+                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
                            from portal_products where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
@@ -953,7 +972,7 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                    """select name,price,currency,description,image,image_type,website_image_url from portal_products
+                            """select name,price,regular_price,currency,description,image,image_type,website_image_url from portal_products
                        where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
                        and lower(name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
@@ -972,7 +991,7 @@ class DatabaseTools:
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
                 product_url = verified_product_url(website, item.get("url"))
-                caption = product_share_caption(item["name"], item["price"], item["currency"], item["description"], product_url)
+                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url)
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
@@ -996,7 +1015,7 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = product_share_caption(product["name"], product["price"], product["currency"], product["description"], product_url)
+            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url)
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
@@ -1027,14 +1046,14 @@ class DatabaseTools:
                 else:
                     if query.strip() == "*":
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
+                            """select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
                                from portal_products where customer_id=%s and status='active'
                                order by updated_at desc""",
                             (customer_id,),
                         ).fetchall()
                     else:
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
+                            """select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
                                from portal_products where customer_id=%s and status='active'
                                and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                     @@ websearch_to_tsquery('simple',%s) or name ilike %s)
@@ -1045,6 +1064,8 @@ class DatabaseTools:
                     for row in rows:
                         if row["price"] is not None:
                             row["price"] = float(row["price"])
+                        if row["regular_price"] is not None:
+                            row["regular_price"] = float(row["regular_price"])
                 return {"ok": True, "results": rows}
             if name == "book_appointment":
                 name_value = str(arguments.get("customer_name", "")).strip()[:150]
