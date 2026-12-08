@@ -974,6 +974,7 @@ def create_bridge_app():
                     reply = 'Samawenna, me welawe eka check karanna bari una. Karunakara oyage prashnaya aye ewanna.'
                 return {'reply': reply, 'transcription': transcription}
             order = response.get('order')
+            manual_handover = False
             if can_order:
                 order = confirmed_summary_order(history, text, products, link.get('payment_methods') or [], caller_phone) or order
             localize_reply = False
@@ -999,6 +1000,7 @@ def create_bridge_app():
                     order.update(customer_name=name, customer_phone=order.get('customer_phone') or caller_phone, phone_confirmed=bool(phone), order_confirmed=True, delivery_address=delivery_address if delivery_method == 'delivery' else 'Pickup: Kiribathgoda', notes=(str(order.get('notes', '')).strip() + f'\nFulfillment: {delivery_method}').strip())
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
+                        manual_handover = True
                         reply = 'உங்கள் ஆர்டர் கோரிக்கை பதிவு செய்யப்பட்டது. எங்கள் குழு விரைவில் உங்களைத் தொடர்புகொள்ளும்.' if re.search(r'[\u0b80-\u0bff]', previous) else 'ඔබගේ ඇණවුම් ඉල්ලීම සටහන් කළා. අපගේ කණ්ඩායම ඉක්මනින් ඔබව සම්බන්ධ කරගනී.' if re.search(r'[\u0d80-\u0dff]', previous) else 'Your order request has been recorded. Our team will get in touch with you soon.'
                         if configured and 'bank transfer' in configured['name'].casefold():
                             details = configured['details'].strip()
@@ -1009,13 +1011,6 @@ def create_bridge_app():
                             else:
                                 reply = f'Your order request has been recorded. Bank details:\n{details}\nPlease send the payment receipt here. A member of our team will call you to confirm the order.'
                         if placed.get('order', {}).get('created'):
-                            try:
-                                async with httpx.AsyncClient(timeout=8) as client:
-                                    labeled = await client.post('http://127.0.0.1:8099/mark-manual', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
-                                    labeled.raise_for_status()
-                            except httpx.HTTPError:
-                                logger.exception('Order saved but Manual handover label failed')
-                                return {'reply': '', 'transcription': transcription}
                             async def notify_order():
                                 try:
                                     async with httpx.AsyncClient(timeout=30) as client:
@@ -1086,7 +1081,7 @@ def create_bridge_app():
             elapsed_ms = (time.perf_counter() - started) * 1000
             if elapsed_ms > 10000:
                 logger.warning('Slow WhatsApp reply: total %.0f ms, setup %.0f ms, lock wait %.0f ms, model %.0f ms, remaining %.0f ms', elapsed_ms, references_ms, lock_wait_ms, model_ms, elapsed_ms - references_ms - lock_wait_ms - model_ms)
-            return {'reply': reply, 'transcription': transcription}
+            return {'reply': reply, 'transcription': transcription, 'manual_handover': manual_handover}
 
     @app.websocket('/call')
     async def linked_call(socket: WebSocket):

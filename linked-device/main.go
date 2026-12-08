@@ -78,6 +78,7 @@ type linkedSession struct {
 	seen        map[string]struct{}
 	labels      map[string]string
 	chats       map[string]map[string]bool
+	manualPeers map[string]bool
 	labelsReady bool
 }
 
@@ -129,6 +130,9 @@ func (m *manager) run(ctx context.Context, id string) {
 			m.mu.Lock()
 			if session := m.sessions[id]; session != nil && event.Action != nil {
 				key := event.JID.ToNonAD().String()
+				if strings.EqualFold(strings.TrimSpace(session.labels[event.LabelID]), "manual") {
+					delete(session.manualPeers, key)
+				}
 				if session.chats[key] == nil {
 					session.chats[key] = map[string]bool{}
 				}
@@ -569,7 +573,7 @@ func (m *manager) start(id string) {
 	defer m.mu.Unlock()
 	if _, ok := m.sessions[id]; !ok {
 		ctx, cancel := context.WithCancel(context.Background())
-		session := &linkedSession{cancel: cancel, done: make(chan struct{}), seen: map[string]struct{}{}, labels: map[string]string{}, chats: map[string]map[string]bool{}}
+		session := &linkedSession{cancel: cancel, done: make(chan struct{}), seen: map[string]struct{}{}, labels: map[string]string{}, chats: map[string]map[string]bool{}, manualPeers: map[string]bool{}}
 		m.sessions[id] = session
 		go func() {
 			defer close(session.done)
@@ -592,7 +596,15 @@ func (m *manager) manualChat(ctx context.Context, id string, client *whatsmeow.C
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	s := m.sessions[id]
-	if s == nil || !s.labelsReady {
+	if s == nil {
+		return true
+	}
+	for _, key := range keys {
+		if s.manualPeers[key] {
+			return true
+		}
+	}
+	if !s.labelsReady {
 		return true
 	}
 	for label, name := range s.labels {
@@ -617,10 +629,15 @@ func (m *manager) manualChat(ctx context.Context, id string, client *whatsmeow.C
 func (m *manager) markManual(ctx context.Context, id string, jid types.JID) error {
 	m.mu.Lock()
 	s := m.sessions[id]
-	if s == nil || s.client == nil || !s.labelsReady {
+	if s == nil {
 		m.mu.Unlock()
-		return errors.New("WhatsApp labels are not ready")
+		return errors.New("WhatsApp session is not ready")
 	}
+	key := jid.ToNonAD().String()
+	if s.manualPeers == nil {
+		s.manualPeers = map[string]bool{}
+	}
+	s.manualPeers[key] = true
 	client := s.client
 	label := ""
 	for key, name := range s.labels {
@@ -629,15 +646,15 @@ func (m *manager) markManual(ctx context.Context, id string, jid types.JID) erro
 		}
 	}
 	m.mu.Unlock()
-	if label == "" {
-		return errors.New("Create a Manual label in WhatsApp Business first")
+	if client == nil || label == "" {
+		return errors.New("WhatsApp Manual label is not ready; automated replies are paused for this chat")
 	}
 	if err := client.SendAppState(ctx, appstate.BuildLabelChat(jid.ToNonAD(), label, true)); err != nil {
 		return err
 	}
 	m.mu.Lock()
 	if m.sessions[id] == s {
-		key := jid.ToNonAD().String()
+		delete(s.manualPeers, key)
 		if s.chats[key] == nil {
 			s.chats[key] = map[string]bool{}
 		}
@@ -763,8 +780,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		log.Printf("slow WhatsApp reply request for connection %s: %v", id, elapsed)
 	}
 	var result struct {
-		Reply         string `json:"reply"`
-		Transcription string `json:"transcription"`
+		Reply          string `json:"reply"`
+		Transcription  string `json:"transcription"`
+		ManualHandover bool   `json:"manual_handover"`
 	}
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&result) != nil {
 		log.Printf("chat reply failed for connection %s: status=%d", id, response.StatusCode)
@@ -776,7 +794,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		}
 	}
 	if reply := strings.TrimSpace(result.Reply); reply != "" {
-		if m.manualChat(ctx, id, client, event.Info.Chat) {
+		if !result.ManualHandover && m.manualChat(ctx, id, client, event.Info.Chat) {
 			return
 		}
 		sent, sendErr := client.SendMessage(requestCtx, event.Info.Chat.ToNonAD(), &waE2E.Message{Conversation: proto.String(reply)})
@@ -796,6 +814,11 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		}
 		if sendErr != nil {
 			log.Printf("chat reply send failed for connection %s: %v", id, sendErr)
+		}
+		if result.ManualHandover {
+			if err := m.markManual(requestCtx, id, event.Info.Chat); err != nil {
+				log.Printf("order handover enabled locally but WhatsApp label failed for connection %s: %v", id, err)
+			}
 		}
 	}
 }
