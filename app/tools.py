@@ -162,13 +162,13 @@ def variant_price_summary(variants, currency):
         varying = sorted(keys)
     grouped = {}
     for options, price, regular in priced:
-        label = ", ".join(f"{key}: {options[key]}" for key in varying if key in options) or "Selected option"
+        label = ", ".join(options[key] if len(varying) == 1 else f"{key}: {options[key]}" for key in varying if key in options) or "Selected option"
         grouped.setdefault((price, regular), set()).add(label)
     lines = []
     for (price, regular), labels in grouped.items():
         current = f"{currency} {price:,.2f}".rstrip("0").rstrip(".")
         was = f"{currency} {regular:,.2f}".rstrip("0").rstrip(".")
-        amount = f"sale {current} (was {was})" if regular > price else current
+        amount = f"sale {current} (regular {was})" if regular > price else current
         lines.append(f"{', '.join(sorted(labels))}: {amount}")
     return "Prices by option: " + "; ".join(lines)
 
