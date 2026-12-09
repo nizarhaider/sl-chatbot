@@ -64,20 +64,34 @@ async def describe_chat_image(client, part, text):
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
-            contents=[part, 'Describe the garment visible in this customer photo using distinctive colour, pattern, cut, sleeves, neckline and other visible details. Return concise search keywords suitable for finding the exact item in a clothing catalogue. Do not guess a product name or stock. Customer message: ' + text[:1000]],
+            contents=[part, 'Inspect the photo itself and identify the garment type and main colour. Distinguish a jumpsuit with two separate trouser legs from a dress with one continuous skirt; do not classify by length alone. Then briefly describe visible cut and details for catalogue search. Do not guess a product name or stock. Customer message: ' + text[:1000]],
             config=genai.types.GenerateContentConfig(
                 max_output_tokens=200,
                 response_mime_type='application/json',
-                response_json_schema={'type': 'object', 'properties': {'description': {'type': 'string'}, 'keywords': {'type': 'string'}}, 'required': ['description', 'keywords']},
+                response_json_schema={'type': 'object', 'properties': {'garment_type': {'type': 'string', 'enum': ['jumpsuit', 'dress', 'skirt', 'top', 'pants', 'set', 'other']}, 'primary_color': {'type': 'string'}, 'description': {'type': 'string'}, 'keywords': {'type': 'string'}}, 'required': ['garment_type', 'primary_color', 'description', 'keywords']},
             ),
         )
         assessment = json.loads(result.text or '{}')
-        return {'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'matches': []}
+        return {'garment_type': str(assessment.get('garment_type', 'other')).casefold(), 'primary_color': str(assessment.get('primary_color', '')).casefold()[:60], 'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'matches': []}
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
-        return {'description': '', 'keywords': '', 'matches': []}
+        return {'garment_type': 'other', 'primary_color': '', 'description': '', 'keywords': '', 'matches': []}
 
 
 async def match_chat_image(client, part, text, products, assessment):
+    category_terms = {
+        'jumpsuit': ('jumpsuit', 'romper'),
+        'dress': ('dress', 'gown'),
+        'skirt': ('skirt',),
+        'top': ('top', 'blouse', 'shirt'),
+        'pants': ('pants', 'trouser', 'shorts'),
+        'set': ('set', 'co-ord', 'coord'),
+    }.get(assessment.get('garment_type'), ())
+    category_candidates = [item for item in products if any(term in normalized_product_text(' '.join((str(item.get('category', '')), str(item.get('name', ''))))) for term in category_terms)]
+    color = normalized_product_text(assessment.get('primary_color', ''))
+    color_matches = [item for item in category_candidates if color and color in normalized_product_text(' '.join((str(item.get('name', '')), str(item.get('description', '')))))]
+    preferred = color_matches or category_candidates
+    products = list({item['name']: item for item in [*preferred, *products]}.values())[:40]
+
     async def candidate(item):
         if not item.get('website_image_url'):
             return None
@@ -92,20 +106,21 @@ async def match_chat_image(client, part, text, products, assessment):
                     output = BytesIO()
                     image.save(output, format='JPEG', quality=70)
                     return output.getvalue()
-            return item['name'], genai.types.Part.from_bytes(data=await asyncio.to_thread(thumbnail), mime_type='image/jpeg')
+            return item, genai.types.Part.from_bytes(data=await asyncio.to_thread(thumbnail), mime_type='image/jpeg')
         except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
             return None
 
     candidates = [item for item in await asyncio.gather(*(candidate(item) for item in products[:40])) if item]
-    names = [name for name, _ in candidates]
+    names = [item['name'] for item, _ in candidates]
+    available_names = set(names)
     prompt = ('The first image is the customer photo. Compare it with the labelled catalogue photos that follow. '
-              'Return the exact product only when the garment is visibly the same item, including distinctive pattern, colour and design. '
-              'Also return up to three different catalogue products that are genuinely similar in visible style, colour, cut or pattern, ranked by similarity. '
-              'Do not include unrelated items or repeat the exact product in similar_matches. Empty arrays are correct when no reliable match exists. Do not infer stock. '
-              'Customer photo description: ' + assessment['description'] + '. Keywords: ' + assessment['keywords'] + '. Customer message: ' + text[:1000])
+              'Inspect the customer photo directly; its text description is only a clue and may be wrong. Determine the garment category from its structure, including whether the lower half has two trouser legs or one continuous skirt. '
+              'Return an exact match only if it is visibly the same item. Otherwise return up to three useful similar products, prioritizing the same garment category and main colour before pattern or styling. Do not suggest dresses for a visible jumpsuit when jumpsuits are available. '
+              'Do not repeat the exact product in similar_matches. Do not infer stock. '
+              'Visual category: ' + assessment.get('garment_type', 'other') + '. Main colour: ' + assessment.get('primary_color', '') + '. Description clue: ' + assessment['description'] + '. Keywords: ' + assessment['keywords'] + '. Customer message: ' + text[:1000])
     contents = [part, prompt]
-    for name, candidate_part in candidates:
-        contents.extend([name, candidate_part])
+    for item, candidate_part in candidates:
+        contents.extend([f"{item['name']} | category: {item.get('category', '')} | details: {item.get('description', '')[:400]}", candidate_part])
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
@@ -119,9 +134,13 @@ async def match_chat_image(client, part, text, products, assessment):
         assessment = json.loads(result.text or '{}')
         exact = [name for name in assessment.get('matches', []) if isinstance(name, str) and name in names][:1]
         similar = [name for name in assessment.get('similar_matches', []) if isinstance(name, str) and name in names and name not in exact][:3]
+        if not exact and category_candidates:
+            fallback = [item['name'] for item in (color_matches or category_candidates) if item['name'] in available_names and item['name'] not in similar]
+            similar = list(dict.fromkeys([*fallback, *similar]))[:3]
         return {'matches': exact, 'similar_matches': similar}
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
-        return {'matches': [], 'similar_matches': []}
+        fallback = [item['name'] for item in (color_matches or category_candidates) if item['name'] in available_names][:3]
+        return {'matches': [], 'similar_matches': fallback}
 
 
 async def save_chat_image_context(connection_id, message_id, assessment, text):
@@ -129,7 +148,8 @@ async def save_chat_image_context(connection_id, message_id, assessment, text):
     similar = ', '.join(assessment.get('similar_matches', []))
     description = assessment['description'] or assessment['keywords']
     customer_text = '' if text.strip() == '[Photo attached]' else f'; customer text: {text[:1000]}'
-    context = f"[Photo attached; visual match: {matches}; similar catalogue options: {similar}; description: {description}{customer_text}]"
+    visual_details = f"; garment type: {assessment.get('garment_type', 'other')}; main colour: {assessment.get('primary_color', '')}" if assessment.get('primary_color') else ''
+    context = f"[Photo attached; visual match: {matches}; similar catalogue options: {similar}{visual_details}; description: {description}{customer_text}]"
 
     def save():
         with connection() as db:
