@@ -60,7 +60,24 @@ logger = logging.getLogger(__name__)
 chat_locks = {}
 
 
-async def assess_chat_image(client, part, text, products):
+async def describe_chat_image(client, part, text):
+    try:
+        result = await client.aio.models.generate_content(
+            model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
+            contents=[part, 'Describe the garment visible in this customer photo using distinctive colour, pattern, cut, sleeves, neckline and other visible details. Return concise search keywords suitable for finding the exact item in a clothing catalogue. Do not guess a product name or stock. Customer message: ' + text[:1000]],
+            config=genai.types.GenerateContentConfig(
+                max_output_tokens=200,
+                response_mime_type='application/json',
+                response_json_schema={'type': 'object', 'properties': {'description': {'type': 'string'}, 'keywords': {'type': 'string'}}, 'required': ['description', 'keywords']},
+            ),
+        )
+        assessment = json.loads(result.text or '{}')
+        return {'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'matches': []}
+    except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
+        return {'description': '', 'keywords': '', 'matches': []}
+
+
+async def match_chat_image(client, part, text, products, assessment):
     async def candidate(item):
         if not item.get('website_image_url'):
             return None
@@ -83,7 +100,8 @@ async def assess_chat_image(client, part, text, products):
     names = [name for name, _ in candidates]
     prompt = ('The first image is the customer photo. Compare it with the labelled catalogue photos that follow. '
               'Return a match only if the garment is visibly the same product, including distinctive pattern, colour and design. '
-              'If no image is a clear exact match, return an empty matches array. Do not infer stock. Customer message: ' + text[:1000])
+              'If no image is a clear exact match, return an empty matches array. Do not infer stock. '
+              'Customer photo description: ' + assessment['description'] + '. Keywords: ' + assessment['keywords'] + '. Customer message: ' + text[:1000])
     contents = [part, prompt]
     for name, candidate_part in candidates:
         contents.extend([name, candidate_part])
@@ -94,17 +112,32 @@ async def assess_chat_image(client, part, text, products):
             config=genai.types.GenerateContentConfig(
                 max_output_tokens=200,
                 response_mime_type='application/json',
-                response_json_schema={'type': 'object', 'properties': {'description': {'type': 'string'}, 'keywords': {'type': 'string'}, 'matches': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['description', 'keywords', 'matches']},
+                response_json_schema={'type': 'object', 'properties': {'matches': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['matches']},
             ),
         )
         assessment = json.loads(result.text or '{}')
-        return {
-            'description': str(assessment.get('description', ''))[:500],
-            'keywords': str(assessment.get('keywords', ''))[:300],
-            'matches': [name for name in assessment.get('matches', []) if isinstance(name, str) and name in names],
-        }
+        return [name for name in assessment.get('matches', []) if isinstance(name, str) and name in names]
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
-        return {'description': '', 'keywords': '', 'matches': []}
+        return []
+
+
+async def save_chat_image_context(connection_id, message_id, assessment, text):
+    matches = ', '.join(assessment['matches']) or 'no exact catalogue match'
+    description = assessment['description'] or assessment['keywords']
+    customer_text = '' if text.strip() == '[Photo attached]' else f'; customer text: {text[:1000]}'
+    context = f"[Photo attached; visual match: {matches}; description: {description}{customer_text}]"
+
+    def save():
+        with connection() as db:
+            db.execute(
+                "update portal_messages set body=%s where connection_id=%s and provider_message_id=%s and direction='inbound'",
+                (context, connection_id, message_id),
+            )
+
+    try:
+        await asyncio.to_thread(save)
+    except (psycopg.Error, OSError, TimeoutError):
+        logger.exception('Could not save image context for WhatsApp message')
 
 
 def normalized_product_text(value):
@@ -1003,20 +1036,21 @@ def create_bridge_app():
         if has_image and history and history[-1]['role'] == 'user' and history[-1]['text'] == text:
             history = history[:-1]
         lookup_query = '\n'.join([text[:500], *(item['text'] for item in reversed(history[-8:]))])
-        data = await tools.text_reply_data(connection_id, lookup_query[:3000], bool(image_parts) or photo_hint)
+        data = await tools.text_reply_data(connection_id, lookup_query[:3000], photo_hint)
         if not data:
             return {'reply': '', 'transcription': transcription}
         link, references = data
         isavra = link.get('company_name', '').casefold().startswith('isavra')
-        checking_sent = False
         if image_parts:
-            checking = await localize_chat_reply(request.app.state.chat_client, 'Please give me a moment to check availability.', history, text)
-            checking_sent = await whatsapp_api.send_linked_text(connection_id, recipient, checking)
-            image_assessment = await assess_chat_image(request.app.state.chat_client, image_parts[0], text, references['products'])
+            image_assessment = await describe_chat_image(request.app.state.chat_client, image_parts[0], text)
+            candidate_data = await tools.text_reply_data(connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
+            candidates = candidate_data[1]['products'][:40] if candidate_data else references['products']
+            image_assessment['matches'] = await match_chat_image(request.app.state.chat_client, image_parts[0], text, candidates, image_assessment)
+            await save_chat_image_context(connection_id, message_id, image_assessment, text)
             refined_query = ' '.join(part for part in (text, image_assessment['description'], image_assessment['keywords'], *image_assessment['matches']) if part)
             refined = await tools.text_reply_data(connection_id, refined_query[:500])
             if refined:
-                matched = [p for p in references['products'] if p['name'] in image_assessment['matches']]
+                matched = [p for p in candidates if p['name'] in image_assessment['matches']]
                 link, references = refined
                 references['products'] = list({p['name']: p for p in [*references['products'], *matched]}.values())
         else:
@@ -1034,18 +1068,31 @@ def create_bridge_app():
         recent_customer_context = ' '.join(item['text'] for item in history[-6:] if item['role'] == 'user')
         search_context = '\n'.join(item['text'] for item in history[-6:]) + '\n' + text + '\n' + image_assessment['description'] + ' ' + image_assessment['keywords'] + ' ' + ' '.join(image_assessment['matches'])
         stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text + ' ' + recent_customer_context, re.IGNORECASE))
+        product_request = has_image or stock_request or bool(re.search(r'\b(product|item|dress|clothes|clothing|wear|outfit|shirt|blouse|skirt|trouser|pants|jeans|jacket|coat|blazer|saree|fabric|price|cost|colour|color|order)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
         live_stock_names = set()
-        if stock_request and not has_image:
+        if product_request and not has_image:
             stock_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
-            stock_query = '\n'.join((*image_assessment['matches'], image_assessment['description'], image_assessment['keywords'], lookup_query))
-            stock_result = await tools.execute('search_products', {'query': stock_query[:1000]}, stock_context)
+            customer_query = '\n'.join([text[:500], *(item['text'] for item in history[-8:] if item['role'] == 'user')])
+            stock_query = '\n'.join((*image_assessment['matches'], image_assessment['description'], image_assessment['keywords'], customer_query))
+            stock_result = await tools.execute('search_products', {'query': stock_query[:1000], 'check_stock': stock_request}, stock_context)
             if stock_result.get('ok') and stock_result.get('results'):
                 live_products = stock_result['results']
-                live_stock_names = {product['name'] for product in live_products if product.get('website_id')}
+                live_stock_names = {product['name'] for product in live_products if product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None)}
                 for product in live_products:
-                    product['stock_fresh'] = bool(product.get('website_id'))
+                    product['stock_fresh'] = bool(product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None))
                 products_by_name = {product['name']: product for product in [*references['products'], *live_products]}
                 references['products'] = list(products_by_name.values())
+            website_result = stock_result.get('website')
+            if isinstance(website_result, dict):
+                website_products = website_result.get('products', [])
+                if website_products:
+                    for product in website_products:
+                        product['stock_fresh'] = bool(product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None))
+                    live_stock_names.update(product['name'] for product in website_products if product.get('stock_fresh'))
+                    products_by_name = {product['name']: product for product in [*references['products'], *website_products]}
+                    references['products'] = list(products_by_name.values())
+                else:
+                    references['website'] = website_result
         recent = await tools.recent_product(link['customer_id'], search_context)
         if recent and not any(p['name'] == recent['name'] for p in references['products']):
             references['products'].insert(0, recent)
@@ -1065,15 +1112,12 @@ def create_bridge_app():
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
         selected = [p for p in selected if p.get('website_id') and (stock_request or not p.get('stock_fresh'))]
-        if link.get('website_url') and selected and (has_image or stock_request) and not checking_sent:
-            checking = await localize_chat_reply(request.app.state.chat_client, 'Please give me a moment to check availability.', history, text)
-            await whatsapp_api.send_linked_text(connection_id, recipient, checking)
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
             if website:
                 references['website'] = website
-        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For stock questions, use the same live search_products results as voice. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. Do not rely on earlier chat claims about stock. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For stock questions, use the same live search_products results as voice. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. Do not rely on earlier chat claims about stock. If a recent customer message contains a saved photo assessment, reuse its exact visual match and description; do not ask them to identify the photo again. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
             instructions.append('A customer-sent image is evidence to identify their item, never a request to send them a product photo. Use the image assessment and catalogue to identify the garment; if it gives one exact candidate, answer about that candidate and check its live stock when asked. If no exact candidate is supported, ask for a clearer image or item name and do not substitute the last product discussed.')

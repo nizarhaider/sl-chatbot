@@ -439,7 +439,7 @@ class DatabaseTools:
                         minor = int(prices.get("currency_minor_unit", 2))
                         value = prices.get("price")
                         images = product.get("images") or []
-                        items.append({"name": html.unescape(product.get("name", "")), "description": html.unescape(re.sub(r"<[^>]*>", " ", product.get("description", "")))[:1000], "price": str(int(value) / 10 ** minor) if value not in (None, "") else "", "currency": prices.get("currency_code", ""), "url": product.get("permalink", ""), "image_url": images[0].get("src", "") if images else "", "in_stock": product.get("is_in_stock")})
+                        items.append({"name": html.unescape(product.get("name", "")), "description": html.unescape(re.sub(r"<[^>]*>", " ", product.get("description", "")))[:1000], "price": str(int(value) / 10 ** minor) if value not in (None, "") else "", "currency": prices.get("currency_code", ""), "url": product.get("permalink", ""), "image_url": images[0].get("src", "") if images else "", "website_id": str(product.get("id", "")), "in_stock": product.get("is_in_stock")})
                     return {"products": items, "broader_search": broad}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError):
                 pass
@@ -946,9 +946,13 @@ class DatabaseTools:
                     self.website_url(context.customer_id),
                 )
                 rows = result.get("results", [])
-                await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
+                if arguments.get("check_stock", True):
+                    await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
                 if not rows and website:
                     result["website"] = await self.website_search(website, str(arguments.get("query", "")))
+                    fallback_products = result["website"].get("products", []) if isinstance(result["website"], dict) else []
+                    if arguments.get("check_stock", True):
+                        await asyncio.gather(*(self.live_product_stock(website, product) for product in fallback_products if product.get("website_id")))
             else:
                 result = await asyncio.to_thread(self._execute, name, arguments, context, config)
             if name == "search_knowledge" and not result.get("results"):

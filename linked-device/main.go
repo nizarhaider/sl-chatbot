@@ -177,7 +177,7 @@ func (m *manager) run(ctx context.Context, id string) {
 					if followup != nil {
 						select {
 						case next = <-followup:
-						case <-time.After(5 * time.Second):
+						case <-time.After(20 * time.Second):
 						case <-ctx.Done():
 						}
 						m.mu.Lock()
