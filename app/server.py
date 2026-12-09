@@ -1140,7 +1140,7 @@ def create_bridge_app():
                             else:
                                 reply = f'Your order request has been recorded. Bank details:\n{details}\nPlease send the payment receipt here. A member of our team will call you to confirm the order.'
                         if isavra:
-                            reply = 'Your order request is recorded. The Isavra team will take it from here. Thank you.'
+                            reply = 'Your order request is recorded. A human agent will take it from here. Thank you.'
                         if placed.get('order', {}).get('created'):
                             async def notify_order():
                                 try:
