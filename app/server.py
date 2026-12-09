@@ -1286,6 +1286,8 @@ def create_bridge_app():
                 task = asyncio.create_task(save_usage())
                 call_state.archive_tasks.add(task)
                 task.add_done_callback(call_state.archive_tasks.discard)
+            if knowledge_image and not chart_requested:
+                knowledge_image = ''
             if isavra and knowledge_image and 'size chart' in knowledge_image.casefold() and re.search(r'\bblazer\b', search_context, re.IGNORECASE):
                 knowledge_image = ''
             if isavra and chart_requested and not re.search(r'\bblazer\b', search_context, re.IGNORECASE):
