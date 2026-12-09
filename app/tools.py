@@ -129,7 +129,7 @@ def optimize_whatsapp_image(content, content_type):
         return content, content_type
 
 
-def product_share_caption(name, price, regular_price, currency, description, url):
+def product_share_caption(name, price, regular_price, currency, description, url, brief=False):
     options = []
     details = []
     for raw_line in html.unescape(re.sub(r"<[^>]*>", " ", str(description or ""))).splitlines():
@@ -155,6 +155,8 @@ def product_share_caption(name, price, regular_price, currency, description, url
     option_text = "; ".join(dict.fromkeys(options[:4]))
     price_text = f"Sale price: {currency} {formatted_price}" if formatted_regular else f"{currency} {formatted_price}" if formatted_price else ""
     regular_text = f"Regular price: {currency} {formatted_regular}" if formatted_regular else ""
+    if brief:
+        return "\n".join(part for part in (str(name).strip(), " · ".join(part for part in (regular_text, price_text) if part), summary[:120]) if part)
     return "\n\n".join(part for part in (str(name).strip(), regular_text, price_text, summary, f"Options: {option_text}" if option_text else "", url) if part)
 
 
@@ -976,7 +978,7 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                            """select name,price,regular_price,currency,description,image,image_type,website_image_url from portal_products
+                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_id from portal_products
                        where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
                        and lower(name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
@@ -995,7 +997,7 @@ class DatabaseTools:
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
                 product_url = verified_product_url(website, item.get("url"))
-                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url)
+                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")))
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
@@ -1004,6 +1006,8 @@ class DatabaseTools:
         try:
             website = await self.website_url(context.customer_id)
             if website:
+                if product.get("website_id"):
+                    await self.live_product_stock(website, product)
                 item = await self.website_search(website, product["name"])
                 if item and "products" in item:
                     item = next((candidate for candidate in item["products"] if candidate.get("name", "").casefold() == product["name"].casefold()), None)
@@ -1019,7 +1023,7 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url)
+            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")))
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
