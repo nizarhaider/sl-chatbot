@@ -840,7 +840,7 @@ class DatabaseTools:
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
-                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
+                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available,website_image_url
                            from portal_products where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end

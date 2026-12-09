@@ -65,10 +65,11 @@ func (a *audioQueue) add(b []byte) {
 func (a *audioQueue) clear() { a.mu.Lock(); a.data = nil; a.mu.Unlock() }
 
 type manager struct {
-	db         *pgxpool.Pool
-	mu         sync.Mutex
-	sessions   map[string]*linkedSession
-	chatQueues map[string]chan struct{}
+	db            *pgxpool.Pool
+	mu            sync.Mutex
+	sessions      map[string]*linkedSession
+	chatQueues    map[string]chan struct{}
+	pendingPhotos map[string]chan *events.Message
 }
 
 type linkedSession struct {
@@ -145,6 +146,17 @@ func (m *manager) run(ctx context.Context, id string) {
 			if !event.Info.IsGroup && !event.Info.IsNewsletterStatus {
 				key := id + ":" + event.Info.Chat.ToNonAD().String()
 				m.mu.Lock()
+				if pending := m.pendingPhotos[key]; pending != nil && !event.Info.IsFromMe && event.Message != nil && (event.Message.GetConversation() != "" || event.Message.GetExtendedTextMessage() != nil) {
+					delete(m.pendingPhotos, key)
+					pending <- event
+					m.mu.Unlock()
+					return
+				}
+				var followup chan *events.Message
+				if !event.Info.IsFromMe && event.Message != nil && event.Message.GetImageMessage() != nil && strings.TrimSpace(event.Message.GetImageMessage().GetCaption()) == "" {
+					followup = make(chan *events.Message, 1)
+					m.pendingPhotos[key] = followup
+				}
 				previous := m.chatQueues[key]
 				done := make(chan struct{})
 				m.chatQueues[key] = done
@@ -161,7 +173,26 @@ func (m *manager) run(ctx context.Context, id string) {
 						close(done)
 						m.mu.Unlock()
 					}()
-					m.replyToMessage(ctx, id, client, event)
+					var next *events.Message
+					if followup != nil {
+						select {
+						case next = <-followup:
+						case <-time.After(5 * time.Second):
+						case <-ctx.Done():
+						}
+						m.mu.Lock()
+						if next == nil {
+							select {
+							case next = <-followup:
+							default:
+							}
+						}
+						if m.pendingPhotos[key] == followup {
+							delete(m.pendingPhotos, key)
+						}
+						m.mu.Unlock()
+					}
+					m.replyToMessage(ctx, id, client, event, next)
 				}()
 			}
 		case *events.Connected:
@@ -351,7 +382,7 @@ func main() {
 	defer db.Close()
 	store.DeviceProps.Os = proto.String("SerendibAI")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
-	m := &manager{db: db, sessions: map[string]*linkedSession{}, chatQueues: map[string]chan struct{}{}}
+	m := &manager{db: db, sessions: map[string]*linkedSession{}, chatQueues: map[string]chan struct{}{}, pendingPhotos: map[string]chan *events.Message{}}
 	rows, err := db.Query(ctx, `select id::text from portal_whatsapp_links where enabled`)
 	if err != nil {
 		log.Fatal("Unable to load linked accounts")
@@ -664,7 +695,7 @@ func (m *manager) markManual(ctx context.Context, id string, jid types.JID) erro
 	return nil
 }
 
-func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsmeow.Client, event *events.Message) {
+func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsmeow.Client, event *events.Message, followup *events.Message) {
 	messageID := string(event.Info.ID)
 	if messageID != "" {
 		m.mu.Lock()
@@ -741,6 +772,23 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	}
 	if inserted.RowsAffected() == 0 || event.Info.IsFromMe {
 		return
+	}
+	if followup != nil {
+		nextText := strings.TrimSpace(followup.Message.GetConversation())
+		if nextText == "" && followup.Message.GetExtendedTextMessage() != nil {
+			nextText = strings.TrimSpace(followup.Message.GetExtendedTextMessage().GetText())
+		}
+		if nextText != "" {
+			_, err := m.db.Exec(ctx, `insert into portal_messages
+                (customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id)
+                select customer_id,agent_id,id,$2,$5,'inbound',$4,'received','linked_device',$3
+                from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, string(followup.Info.ID), nextText, phone)
+			if err != nil {
+				log.Printf("follow-up could not be saved for connection %s: %v", id, err)
+				return
+			}
+			text = nextText
+		}
 	}
 	started := time.Now()
 	if m.manualChat(ctx, id, client, event.Info.Chat) {
