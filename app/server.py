@@ -1065,6 +1065,10 @@ def create_bridge_app():
             reply = await localize_chat_reply(request.app.state.chat_client, 'I cannot identify this item from the photo. Could you share its name or product link?', history, text)
             return {'reply': reply, 'transcription': transcription}
         chart_requested = chart_was_requested(text, history)
+        model_history = history if chart_requested else [
+            item for item in history
+            if not (item['role'] == 'user' and re.search(r'\b(?:size|measurement)\s*(?:chart|guide|table)\b', item['text'], re.IGNORECASE))
+        ]
         if isavra and chart_requested and not any('size chart' in doc['name'].casefold() and doc.get('image') for doc in references['knowledge']):
             chart_data = await tools.text_reply_data(connection_id, 'Isavra size chart')
             if chart_data:
@@ -1177,7 +1181,7 @@ def create_bridge_app():
         lock = chat_locks.setdefault(key, asyncio.Lock())
         async with lock:
             lock_wait_ms = (time.perf_counter() - started) * 1000 - references_ms
-            contents = [{'role': item['role'], 'parts': [{'text': item['text']}]} for item in history]
+            contents = [{'role': item['role'], 'parts': [{'text': item['text']}]} for item in model_history]
             contents.append({'role': 'user', 'parts': [{'text': text[:4000]}]})
             model_started = time.perf_counter()
             localize_reply = False
@@ -1294,6 +1298,14 @@ def create_bridge_app():
                 chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
                 if chart:
                     knowledge_image = chart['name']
+            if not reply and not knowledge_image and not product_photo:
+                reply = variant_stock_fallback(text, selected, history)
+                if not reply and chart_requested:
+                    reply = 'Sorry, I could not send the size chart just now. Please try again.'
+                elif not reply and re.fullmatch(r'\s*(?:hi+|hello+|hey+|hai+|helo+|haiyo)[\s!.?]*', text, re.IGNORECASE):
+                    reply = 'Hi! How can I help you today?'
+                elif not reply:
+                    reply = 'Sorry, I missed that. How can I help you with Isavra?'
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
                 if document:
