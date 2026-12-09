@@ -118,15 +118,30 @@ func (m *manager) run(ctx context.Context, id string) {
 	client.AddEventHandler(func(evt any) {
 		switch event := evt.(type) {
 		case *events.LabelEdit:
+			var manualChats []types.JID
 			m.mu.Lock()
 			if session := m.sessions[id]; session != nil && event.Action != nil {
 				if event.Action.GetDeleted() {
 					delete(session.labels, event.LabelID)
 				} else {
 					session.labels[event.LabelID] = event.Action.GetName()
+					if strings.EqualFold(strings.TrimSpace(event.Action.GetName()), "manual") {
+						for chat, labels := range session.chats {
+							if labels[event.LabelID] {
+								if jid, err := types.ParseJID(chat); err == nil {
+									manualChats = append(manualChats, jid)
+								}
+							}
+						}
+					}
 				}
 			}
 			m.mu.Unlock()
+			for _, jid := range manualChats {
+				if err := m.persistManual(context.Background(), id, jid, true); err != nil {
+					log.Printf("manual label state could not be saved for connection %s: %v", id, err)
+				}
+			}
 		case *events.LabelAssociationChat:
 			manualLabel := false
 			m.mu.Lock()
@@ -456,7 +471,10 @@ func main() {
 			http.Error(w, "Unavailable", 503)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]bool{"manual": m.manualChat(r.Context(), b.Connection, client, jid)})
+		m.mu.Lock()
+		ready := session.labelsReady
+		m.mu.Unlock()
+		json.NewEncoder(w).Encode(map[string]bool{"manual": m.manualChat(r.Context(), b.Connection, client, jid), "ready": ready})
 	})
 	http.HandleFunc("/manual-label", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
@@ -473,8 +491,13 @@ func main() {
 			return
 		}
 		jid, err := types.ParseJID(b.Peer)
-		if err != nil || m.setManual(r.Context(), b.Connection, jid, b.Enabled) != nil {
-			http.Error(w, "Unable to update WhatsApp Manual label", 502)
+		if err != nil {
+			http.Error(w, "Invalid WhatsApp chat", 400)
+			return
+		}
+		if err := m.setManual(r.Context(), b.Connection, jid, b.Enabled); err != nil {
+			log.Printf("manual label update failed for connection %s: %v", b.Connection, err)
+			http.Error(w, err.Error(), 502)
 			return
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -701,12 +724,6 @@ func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabl
 		return errors.New("WhatsApp label sync is not ready")
 	}
 	key := jid.ToNonAD().String()
-	if enabled {
-		if s.manualPeers == nil {
-			s.manualPeers = map[string]bool{}
-		}
-		s.manualPeers[key] = true
-	}
 	client := s.client
 	label := ""
 	for id, name := range s.labels {
@@ -726,6 +743,28 @@ func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabl
 		return errors.New("WhatsApp Manual label does not exist")
 	}
 	m.mu.Unlock()
+	if m.manualChat(ctx, id, client, jid) == enabled {
+		m.mu.Lock()
+		if m.sessions[id] == s {
+			if s.chats[key] == nil {
+				s.chats[key] = map[string]bool{}
+			}
+			s.chats[key][label] = enabled
+			delete(s.manualPeers, key)
+		}
+		m.mu.Unlock()
+		return m.persistManual(ctx, id, jid, enabled)
+	}
+	if enabled {
+		m.mu.Lock()
+		if m.sessions[id] == s {
+			if s.manualPeers == nil {
+				s.manualPeers = map[string]bool{}
+			}
+			s.manualPeers[key] = true
+		}
+		m.mu.Unlock()
+	}
 	if err := client.SendAppState(ctx, appstate.BuildLabelChat(jid.ToNonAD(), label, enabled)); err != nil {
 		return err
 	}
