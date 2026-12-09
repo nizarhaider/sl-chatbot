@@ -1000,6 +1000,8 @@ def create_bridge_app():
                 image_error = True
         photo_hint = bool(re.search(r'\b(photo|pic|picture|image|show|see|send)\b', text, re.IGNORECASE))
         history = await tools.message_history(connection_id, peer, message_id)
+        if has_image and history and history[-1]['role'] == 'user' and history[-1]['text'] == text:
+            history = history[:-1]
         lookup_query = '\n'.join([text[:500], *(item['text'] for item in reversed(history[-8:]))])
         data = await tools.text_reply_data(connection_id, lookup_query[:3000], bool(image_parts) or photo_hint)
         if not data:
