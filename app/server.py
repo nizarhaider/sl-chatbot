@@ -92,13 +92,19 @@ def products_mentioned(value, products):
     matches = []
     for product in products:
         name = normalized_product_text(product.get('name', ''))
-        if name:
-            matches.extend((match.start(), len(name), product['name']) for match in re.finditer(r'(?<!\w)' + re.escape(name) + r'(?!\w)', text))
+        words = name.split()
+        minimum = min(3, len(words))
+        aliases = [' '.join(words[:size]) for size in range(len(words), minimum - 1, -1)]
+        for alias in aliases:
+            found = list(re.finditer(r'(?<!\w)' + re.escape(alias) + r'(?!\w)', text))
+            if found:
+                matches.extend((match.start(), len(alias), product['name']) for match in found)
+                break
     selected = []
     for start, length, name in sorted(matches, key=lambda item: (item[0], -item[1])):
         if not any(start < previous + size and previous < start + length for previous, size, _ in selected):
             selected.append((start, length, name))
-    return [name for _, _, name in sorted(selected)]
+    return list(dict.fromkeys(name for _, _, name in sorted(selected)))
 
 
 def resolve_product_photo(text, history, products):
@@ -893,6 +899,8 @@ def create_bridge_app():
         connection_id, peer = body.get('connection', ''), body.get('peer', '')
         message_id, text = body.get('message_id', ''), body.get('text', '')
         recipient = body.get('recipient', '')
+        sender_phone = str(body.get('sender_phone', ''))
+        caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
         has_audio = body.get('audio_attached') == 'true'
         if not re.fullmatch(r'[0-9a-f-]{36}', connection_id) or not isinstance(peer, str) or not peer or len(peer) > 80 or not isinstance(message_id, str) or not message_id or len(message_id) > 128 or not isinstance(text, str) or (not text.strip() and not has_audio) or len(text) > 16000:
             raise HTTPException(status_code=400)
@@ -938,7 +946,9 @@ def create_bridge_app():
             except (binascii.Error, TypeError, ValueError, OSError, UnidentifiedImageError):
                 image_error = True
         photo_hint = bool(re.search(r'\b(photo|pic|picture|image|show|see|send)\b', text, re.IGNORECASE))
-        data, history = await asyncio.gather(tools.text_reply_data(connection_id, text[:500], bool(image_parts) or photo_hint), tools.message_history(connection_id, peer, message_id))
+        history = await tools.message_history(connection_id, peer, message_id)
+        lookup_query = '\n'.join([text[:500], *(item['text'] for item in reversed(history[-8:]))])
+        data = await tools.text_reply_data(connection_id, lookup_query[:3000], bool(image_parts) or photo_hint)
         if not data:
             return {'reply': '', 'transcription': transcription}
         link, references = data
@@ -959,15 +969,27 @@ def create_bridge_app():
                 if chart:
                     references['knowledge'].append(chart)
         search_context = '\n'.join(item['text'] for item in history[-6:]) + '\n' + text + '\n' + image_assessment['description'] + ' ' + image_assessment['keywords'] + ' ' + ' '.join(image_assessment['matches'])
+        stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text, re.IGNORECASE))
+        live_stock_names = set()
+        if stock_request:
+            stock_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
+            stock_result = await tools.execute('search_products', {'query': lookup_query[:1000]}, stock_context)
+            if stock_result.get('ok') and stock_result.get('results'):
+                live_products = stock_result['results']
+                live_stock_names = {product['name'] for product in live_products if product.get('website_id')}
+                for product in live_products:
+                    product['stock_fresh'] = bool(product.get('website_id'))
+                products_by_name = {product['name']: product for product in [*references['products'], *live_products]}
+                references['products'] = list(products_by_name.values())
         recent = await tools.recent_product(link['customer_id'], search_context)
         if recent and not any(p['name'] == recent['name'] for p in references['products']):
             references['products'].insert(0, recent)
         products = references['products']
         photo_requested, exact_photo, _ = resolve_product_photo(text, history, products)
-        selected = [p for p in products if p.get('website_id') and p['name'].casefold() in search_context.casefold()]
+        mentioned_products = set(products_mentioned(search_context, products))
+        selected = [p for p in products if p.get('website_id') and p['name'] in mentioned_products]
         if recent and recent.get('website_id') and recent not in selected:
             selected.append(recent)
-        stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text, re.IGNORECASE))
         if has_image:
             selected = products[:15]
         elif not selected and len(products) == 1:
@@ -980,12 +1002,12 @@ def create_bridge_app():
         if link.get('website_url') and selected and (has_image or stock_request):
             checking = await localize_chat_reply(request.app.state.chat_client, 'Please give me a moment to check availability.', history, text)
             await whatsapp_api.send_linked_text(connection_id, recipient, checking)
-        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id')))
+        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
             if website:
                 references['website'] = website
-        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. Do not rely on earlier chat claims about stock. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For stock questions, use the same live search_products results as voice. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. Do not rely on earlier chat claims about stock. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
             if image_error:
@@ -1000,8 +1022,6 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            sender_phone = str(body.get('sender_phone', ''))
-            caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
             instructions.append(f"For an order, first answer the product question and ask whether the customer wants to place an order. Do not ask about sizes, delivery, pickup, address, or payment until they say yes. Then use the customer's supplied contact number, or their WhatsApp number {caller_phone} if available. If neither is available, ask for a contact number. Include the actual number in the order summary for the customer to confirm; never invent one. Verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the address. Offer the configured payment methods and ask which they prefer. For Isavra pickup, record Kiribathgoda. Collect these before asking for confirmation. Summarize products, sizes, quantities, contact number, fulfillment and payment, then ask once to place it. Only save after clear confirmation. Never claim success before saving.")
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
@@ -1075,8 +1095,6 @@ def create_bridge_app():
                 delivery_address = str(order.get('delivery_address', '')).strip()
                 valid = valid and bool(configured) and delivery_method in ('delivery', 'pickup') and (delivery_method != 'delivery' or bool(delivery_address))
                 if valid:
-                    sender_phone = str(body.get('sender_phone', ''))
-                    caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
                     context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
                     if not phone:
                         phone = re.sub(r'\D', '', caller_phone)
