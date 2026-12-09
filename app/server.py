@@ -1362,10 +1362,10 @@ def create_bridge_app():
                             return {'reply': '', 'transcription': transcription}
                     photo_context = CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id)
                     photo_results = []
-                    exact_single_photo = has_image and len(photo_options) == 1 and photo_options[0] in image_assessment['matches']
+                    single_photo_reply = has_image and len(photo_options) == 1 and bool(reply)
                     for name in photo_options:
                         photo_args = {'product_name': name, 'brief': True}
-                        if exact_single_photo and reply:
+                        if single_photo_reply:
                             photo_args['caption'] = reply
                         photo_results.append(await tools.send_product_image(photo_args, photo_context))
                     sent_count = sum(bool(result.get('ok')) for result in photo_results)
@@ -1375,7 +1375,7 @@ def create_bridge_app():
                     elif sent_count < len(photo_options):
                         reply += '\nSorry, I could not send every photo just now.'
                         localize_reply = True
-                    elif exact_single_photo:
+                    elif single_photo_reply:
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     logger.exception('Similar product photo delivery failed')
