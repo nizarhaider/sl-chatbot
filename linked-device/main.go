@@ -128,10 +128,12 @@ func (m *manager) run(ctx context.Context, id string) {
 			}
 			m.mu.Unlock()
 		case *events.LabelAssociationChat:
+			manualLabel := false
 			m.mu.Lock()
 			if session := m.sessions[id]; session != nil && event.Action != nil {
 				key := event.JID.ToNonAD().String()
 				if strings.EqualFold(strings.TrimSpace(session.labels[event.LabelID]), "manual") {
+					manualLabel = true
 					delete(session.manualPeers, key)
 				}
 				if session.chats[key] == nil {
@@ -140,6 +142,11 @@ func (m *manager) run(ctx context.Context, id string) {
 				session.chats[key][event.LabelID] = event.Action.GetLabeled()
 			}
 			m.mu.Unlock()
+			if manualLabel && event.Action != nil {
+				if err := m.persistManual(context.Background(), id, event.JID, event.Action.GetLabeled()); err != nil {
+					log.Printf("manual label state could not be saved for connection %s: %v", id, err)
+				}
+			}
 		case *events.CallOffer:
 			log.Printf("WhatsApp call offer event received for connection %s", id)
 		case *events.Message:
@@ -451,6 +458,27 @@ func main() {
 		}
 		json.NewEncoder(w).Encode(map[string]bool{"manual": m.manualChat(r.Context(), b.Connection, client, jid)})
 	})
+	http.HandleFunc("/manual-label", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
+			http.Error(w, "Unauthorized", 401)
+			return
+		}
+		var b struct {
+			Connection string `json:"connection"`
+			Peer       string `json:"peer"`
+			Enabled    bool   `json:"enabled"`
+		}
+		if json.NewDecoder(http.MaxBytesReader(w, r.Body, 1024)).Decode(&b) != nil || !regexp.MustCompile(`^[0-9a-f-]{36}$`).MatchString(b.Connection) || !regexp.MustCompile(`^\d{10,20}@(lid|s\.whatsapp\.net)$`).MatchString(b.Peer) {
+			http.Error(w, "Invalid request", 400)
+			return
+		}
+		jid, err := types.ParseJID(b.Peer)
+		if err != nil || m.setManual(r.Context(), b.Connection, jid, b.Enabled) != nil {
+			http.Error(w, "Unable to update WhatsApp Manual label", 502)
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
 	http.HandleFunc("/mark-manual", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), []byte("Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))) != 1 {
 			http.Error(w, "Unauthorized", 401)
@@ -657,6 +685,69 @@ func (m *manager) manualChat(ctx context.Context, id string, client *whatsmeow.C
 	return false
 }
 
+func (m *manager) persistManual(ctx context.Context, id string, jid types.JID, enabled bool) error {
+	_, err := m.db.Exec(ctx, `insert into portal_message_threads(customer_id,contact_phone,manual)
+		select l.customer_id,m.contact_phone,$3 from portal_whatsapp_links l
+		join lateral (select contact_phone from portal_messages where connection_id=l.id and (peer_jid=$2 or contact_phone=$4 or display_phone=$4) order by created_at desc limit 1) m on true
+		where l.id=$1 on conflict(customer_id,contact_phone) do update set manual=excluded.manual,updated_at=now()`, id, jid.ToNonAD().String(), enabled, jid.User)
+	return err
+}
+
+func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabled bool) error {
+	m.mu.Lock()
+	s := m.sessions[id]
+	if s == nil || s.client == nil || !s.labelsReady {
+		m.mu.Unlock()
+		return errors.New("WhatsApp label sync is not ready")
+	}
+	key := jid.ToNonAD().String()
+	if enabled {
+		if s.manualPeers == nil {
+			s.manualPeers = map[string]bool{}
+		}
+		s.manualPeers[key] = true
+	}
+	client := s.client
+	label := ""
+	for id, name := range s.labels {
+		if strings.EqualFold(strings.TrimSpace(name), "manual") {
+			label = id
+			break
+		}
+	}
+	if label == "" {
+		if !enabled {
+			delete(s.manualPeers, key)
+		}
+		m.mu.Unlock()
+		if !enabled {
+			return m.persistManual(ctx, id, jid, false)
+		}
+		return errors.New("WhatsApp Manual label does not exist")
+	}
+	m.mu.Unlock()
+	if err := client.SendAppState(ctx, appstate.BuildLabelChat(jid.ToNonAD(), label, enabled)); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	if m.sessions[id] == s {
+		if enabled {
+			delete(s.manualPeers, key)
+			if s.chats[key] == nil {
+				s.chats[key] = map[string]bool{}
+			}
+			s.chats[key][label] = true
+		} else {
+			delete(s.manualPeers, key)
+			if s.chats[key] != nil {
+				s.chats[key][label] = false
+			}
+		}
+	}
+	m.mu.Unlock()
+	return m.persistManual(ctx, id, jid, enabled)
+}
+
 func (m *manager) markManual(ctx context.Context, id string, jid types.JID) error {
 	m.mu.Lock()
 	s := m.sessions[id]
@@ -692,7 +783,7 @@ func (m *manager) markManual(ctx context.Context, id string, jid types.JID) erro
 		s.chats[key][label] = true
 	}
 	m.mu.Unlock()
-	return nil
+	return m.persistManual(ctx, id, jid, true)
 }
 
 func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsmeow.Client, event *events.Message, followup *events.Message) {
@@ -745,6 +836,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		messageID = "event-" + time.Now().UTC().Format("20060102150405.000000000")
 	}
 	contact := event.Info.Chat.User
+	peer := event.Info.Chat.ToNonAD().String()
 	phone := contact
 	if event.Info.Chat.Server == types.HiddenUserServer {
 		phone = ""
@@ -763,9 +855,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		direction, status = "outbound", "sent"
 	}
 	inserted, err := m.db.Exec(ctx, `insert into portal_messages
-		(customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id)
-		select customer_id,agent_id,id,$2,$5,$6,$4,$7,'linked_device',$3
-		from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, messageID, text, phone, direction, status)
+		(customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id,peer_jid)
+		select customer_id,agent_id,id,$2,$5,$6,$4,$7,'linked_device',$3,$8
+		from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, messageID, text, phone, direction, status, peer)
 	if err != nil {
 		log.Printf("incoming message could not be saved for connection %s: %v", id, err)
 		return
@@ -780,9 +872,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		}
 		if nextText != "" {
 			_, err := m.db.Exec(ctx, `insert into portal_messages
-                (customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id)
-                select customer_id,agent_id,id,$2,$5,'inbound',$4,'received','linked_device',$3
-                from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, string(followup.Info.ID), nextText, phone)
+                (customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id,peer_jid)
+                select customer_id,agent_id,id,$2,$5,'inbound',$4,'received','linked_device',$3,$6
+                from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, string(followup.Info.ID), nextText, phone, followup.Info.Chat.ToNonAD().String())
 			if err != nil {
 				log.Printf("follow-up could not be saved for connection %s: %v", id, err)
 				return
@@ -854,9 +946,9 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 			providerID = string(sent.ID)
 		}
 		_, saveErr := m.db.Exec(requestCtx, `insert into portal_messages
-			(customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id,reply_to_message_id)
-			select customer_id,agent_id,id,$2,$7,'outbound',$4,$5,'linked_device',$6,$3
-			from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, messageID, reply, status, providerID, phone)
+			(customer_id,agent_id,connection_id,contact_phone,display_phone,direction,body,status,source,provider_message_id,reply_to_message_id,peer_jid)
+			select customer_id,agent_id,id,$2,$7,'outbound',$4,$5,'linked_device',$6,$3,$8
+			from portal_whatsapp_links where id=$1 on conflict do nothing`, id, contact, messageID, reply, status, providerID, phone, event.Info.Chat.ToNonAD().String())
 		if saveErr != nil {
 			log.Printf("outgoing message could not be saved for connection %s: %v", id, saveErr)
 		}
