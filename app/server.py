@@ -1149,7 +1149,7 @@ def create_bridge_app():
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
             if website:
                 references['website'] = website
-        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For stock questions, use the same live search_products results as voice. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. Do not rely on earlier chat claims about stock. If a recent customer message contains a saved photo assessment, reuse its exact visual match and description; do not ask them to identify the photo again. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices if known, then ask if they would like a photo when available. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
+        instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For stock questions, use the same live search_products results as voice. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. Do not rely on earlier chat claims about stock. If a recent customer message contains a saved photo assessment, reuse its exact visual match and description; do not ask them to identify the photo again. For a follow-up about a photo, use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If information is missing or contradictory, say you cannot confirm it. Offer a team follow-up only through an enabled ticket action and only say it was passed on after that action succeeds. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices when known, then ask which option they prefer. The chat handler sends a separate image for each listed option when its photo is available, so do not ask whether they want photos. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
         instructions.append('When variant_price_summary is present, state which selected piece or option each price applies to. Never present the lowest parent or set price as the total price for all pieces. If component-level prices are unavailable, say the price depends on the selected piece and do not imply the lowest price covers the full set.')
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
@@ -1298,6 +1298,12 @@ def create_bridge_app():
                 chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
                 if chart:
                     knowledge_image = chart['name']
+            if not has_image and len(photo_options) == 0 and not product_photo:
+                listed_names = products_mentioned(reply, products)
+                photo_products = {p['name']: p for p in products if p.get('image_available')}
+                listed_photos = [name for name in listed_names if name in photo_products]
+                if len(listed_photos) > 1:
+                    photo_options = listed_photos[:3]
             if not reply and not knowledge_image and not product_photo:
                 reply = variant_stock_fallback(text, selected, history)
                 if not reply and chart_requested:
@@ -1334,8 +1340,12 @@ def create_bridge_app():
                             return {'reply': '', 'transcription': transcription}
                     photo_context = CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id)
                     photo_results = []
+                    exact_single_photo = has_image and len(photo_options) == 1 and photo_options[0] in image_assessment['matches']
                     for name in photo_options:
-                        photo_results.append(await tools.send_product_image({'product_name': name, 'brief': True}, photo_context))
+                        photo_args = {'product_name': name, 'brief': True}
+                        if exact_single_photo and reply:
+                            photo_args['caption'] = reply
+                        photo_results.append(await tools.send_product_image(photo_args, photo_context))
                     sent_count = sum(bool(result.get('ok')) for result in photo_results)
                     if not sent_count:
                         reply += '\nSorry, I could not send that photo just now.'
@@ -1343,6 +1353,8 @@ def create_bridge_app():
                     elif sent_count < len(photo_options):
                         reply += '\nSorry, I could not send every photo just now.'
                         localize_reply = True
+                    elif exact_single_photo:
+                        reply = ''
                 except (httpx.HTTPError, ValueError):
                     logger.exception('Similar product photo delivery failed')
                     reply += '\nSorry, I could not send the product photos just now.'
@@ -1354,10 +1366,15 @@ def create_bridge_app():
                         status.raise_for_status()
                         if status.json().get('manual', True):
                             return {'reply': '', 'transcription': transcription}
-                    sent = await tools.send_product_image({'product_name': product_photo}, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
+                    image_args = {'product_name': product_photo}
+                    if reply:
+                        image_args['caption'] = reply
+                    sent = await tools.send_product_image(image_args, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
                     if not sent['ok']:
                         reply += '\nSorry, I could not send the photo just now.'
                         localize_reply = True
+                    else:
+                        reply = ''
                 except (httpx.HTTPError, ValueError):
                     return {'reply': '', 'transcription': transcription}
             if localize_reply:

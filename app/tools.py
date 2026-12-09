@@ -1082,7 +1082,7 @@ class DatabaseTools:
                 product_url = verified_product_url(website, item.get("url"))
                 if item.get("website_id"):
                     await self.live_product_stock(website, item)
-                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")), item.get("variant_price_summary", ""))
+                caption = str(arguments.get("caption") or "").strip() or product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")), item.get("variant_price_summary", ""))
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
@@ -1108,7 +1108,7 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
+            caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
