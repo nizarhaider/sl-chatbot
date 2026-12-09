@@ -129,7 +129,51 @@ def optimize_whatsapp_image(content, content_type):
         return content, content_type
 
 
-def product_share_caption(name, price, regular_price, currency, description, url, brief=False):
+def variant_price_summary(variants, currency):
+    priced = []
+    for variant in variants or []:
+        if not isinstance(variant, dict) or variant.get("price") in (None, ""):
+            continue
+        options = variant.get("options") or []
+        if isinstance(options, dict):
+            options = [{"name": key, "value": value} for key, value in options.items()]
+        values = {
+            str(option.get("name", "Option")).strip(): str(option.get("value", "")).strip().strip("\\\"'")
+            for option in options if isinstance(option, dict) and option.get("value") not in (None, "")
+        }
+        try:
+            price = float(variant["price"])
+            regular = float(variant.get("regular_price") or price)
+        except (TypeError, ValueError):
+            continue
+        priced.append((values, price, regular))
+    if len({(price, regular) for _, price, regular in priced}) < 2:
+        return ""
+    keys = {key for options, _, _ in priced for key in options}
+    varying = []
+    for key in keys:
+        by_value = {}
+        for options, price, regular in priced:
+            if key in options:
+                by_value.setdefault(options[key], set()).add((price, regular))
+        if len({frozenset(values) for values in by_value.values()}) > 1:
+            varying.append(key)
+    if not varying:
+        varying = sorted(keys)
+    grouped = {}
+    for options, price, regular in priced:
+        label = ", ".join(f"{key}: {options[key]}" for key in varying if key in options) or "Selected option"
+        grouped.setdefault((price, regular), set()).add(label)
+    lines = []
+    for (price, regular), labels in grouped.items():
+        current = f"{currency} {price:,.2f}".rstrip("0").rstrip(".")
+        was = f"{currency} {regular:,.2f}".rstrip("0").rstrip(".")
+        amount = f"sale {current} (was {was})" if regular > price else current
+        lines.append(f"{', '.join(sorted(labels))}: {amount}")
+    return "Prices by option: " + "; ".join(lines)
+
+
+def product_share_caption(name, price, regular_price, currency, description, url, brief=False, price_summary=""):
     options = []
     details = []
     for raw_line in html.unescape(re.sub(r"<[^>]*>", " ", str(description or ""))).splitlines():
@@ -155,9 +199,10 @@ def product_share_caption(name, price, regular_price, currency, description, url
     option_text = "; ".join(dict.fromkeys(options[:4]))
     price_text = f"Sale price: {currency} {formatted_price}" if formatted_regular else f"{currency} {formatted_price}" if formatted_price else ""
     regular_text = f"Regular price: {currency} {formatted_regular}" if formatted_regular else ""
+    price_text = price_summary or " · ".join(part for part in (regular_text, price_text) if part)
     if brief:
-        return "\n".join(part for part in (str(name).strip(), " · ".join(part for part in (regular_text, price_text) if part), summary[:120]) if part)
-    return "\n\n".join(part for part in (str(name).strip(), regular_text, price_text, summary, f"Options: {option_text}" if option_text else "", url) if part)
+        return "\n".join(part for part in (str(name).strip(), price_text, summary[:120]) if part)
+    return "\n\n".join(part for part in (str(name).strip(), "" if price_summary else regular_text, price_text, summary, f"Options: {option_text}" if option_text else "", url) if part)
 
 
 @dataclass
@@ -637,14 +682,31 @@ class DatabaseTools:
                 for variant in batch:
                     if not isinstance(variant, dict) or not variant.get("id") or not isinstance(variant.get("is_in_stock"), bool):
                         raise ValueError("Invalid variant catalogue")
-                    variants[str(variant["id"])] = variant["is_in_stock"]
+                    variants[str(variant["id"])] = variant
                 if len(batch) < 100:
                     break
             else:
                 raise ValueError("The variant catalogue exceeds 10,000 items")
             for product in products:
                 options = product.get("variations")
-                product["variant_stock"] = [{"options": v.get("attributes"), "in_stock": variants.get(str(v.get("id")))} for v in options if isinstance(v, dict)] if isinstance(options, list) and options else None
+                precision = 2
+                product["variant_stock"] = []
+                for option in options if isinstance(options, list) else []:
+                    detail = variants.get(str(option.get("id"))) if isinstance(option, dict) else None
+                    if not detail:
+                        continue
+                    prices = detail.get("prices") or {}
+                    precision = int(prices.get("currency_minor_unit", precision))
+                    raw_price = prices.get("price")
+                    raw_regular = prices.get("regular_price")
+                    product["variant_stock"].append({
+                        "options": option.get("attributes"),
+                        "in_stock": detail.get("is_in_stock"),
+                        "price": int(raw_price) / 10**precision if raw_price not in (None, "") else None,
+                        "regular_price": int(raw_regular) / 10**precision if raw_regular not in (None, "") else None,
+                    })
+                if not product["variant_stock"]:
+                    product["variant_stock"] = None
         products = list({p["id"]: p for p in products}.values())
         if not products or len(products) > 2000:
             raise ValueError("No complete catalogue found or catalogue exceeds 2,000 products")
@@ -769,6 +831,7 @@ class DatabaseTools:
         product["website_in_stock"] = None
         product["stock"] = None
         product["variant_stock"] = None
+        product.pop("variant_price_summary", None)
         if not website or not str(product.get("website_id") or "").isdigit():
             return
         domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
@@ -802,12 +865,25 @@ class DatabaseTools:
                 if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in kind.lower():
                     raise ValueError("Invalid variant response")
                 details = {str(item["id"]): item for item in json.loads(body) if isinstance(item, dict) and item.get("id")}
-                product["variant_stock"] = [
-                    {"options": v.get("attributes"), "in_stock": details.get(str(v["id"]), {}).get("is_in_stock")}
-                    for v in variants
-                ]
+                product["variant_stock"] = []
+                for option in variants:
+                    detail = details.get(str(option["id"]), {})
+                    variant_prices = detail.get("prices") or {}
+                    variant_precision = int(variant_prices.get("currency_minor_unit", precision))
+                    raw_price = variant_prices.get("price")
+                    raw_regular = variant_prices.get("regular_price")
+                    product["variant_stock"].append({
+                        "options": option.get("attributes"),
+                        "in_stock": detail.get("is_in_stock"),
+                        "price": int(raw_price) / 10**variant_precision if raw_price not in (None, "") else None,
+                        "regular_price": int(raw_regular) / 10**variant_precision if raw_regular not in (None, "") else None,
+                    })
+                product["variant_price_summary"] = variant_price_summary(product["variant_stock"], prices.get("currency_code") or product.get("currency", ""))
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError, KeyError):
             logger.warning("Live product stock lookup failed")
+
+    def product_price_summary(self, product):
+        return variant_price_summary(product.get("variant_stock"), product.get("currency", ""))
 
     async def recent_product(self, customer_id, history):
         def load():
@@ -817,7 +893,10 @@ class DatabaseTools:
                        from portal_products where customer_id=%s and status='active' and length(name)>3 and position(lower(name) in lower(%s))>0 order by length(name) desc limit 1""",
                     (customer_id, history),
                 ).fetchone()
-        return await asyncio.to_thread(load)
+        product = await asyncio.to_thread(load)
+        if product:
+            product["variant_price_summary"] = self.product_price_summary(product)
+        return product
 
     async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():
@@ -854,6 +933,8 @@ class DatabaseTools:
                 references = {"knowledge": link.pop("knowledge"), "products": link.pop("products")}
                 for document in references["knowledge"]:
                     document["content"] = knowledge_excerpt(document["content"], query)
+                for product in references["products"]:
+                    product["variant_price_summary"] = self.product_price_summary(product)
                 return link, references
 
         return await asyncio.to_thread(load)
@@ -978,12 +1059,14 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_id from portal_products
+                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_id,website_variant_stock as variant_stock from portal_products
                        where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
                        and lower(name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
                 ).fetchone()
         product = await asyncio.to_thread(load)
+        if product:
+            product["variant_price_summary"] = variant_price_summary(product.get("variant_stock"), product.get("currency", ""))
         if not product:
             website = await self.website_url(context.customer_id)
             item = await self.website_search(website, product_name) if website else None
@@ -997,7 +1080,9 @@ class DatabaseTools:
                 if content_type not in ("image/jpeg", "image/png"):
                     raise ValueError("Unsupported product image")
                 product_url = verified_product_url(website, item.get("url"))
-                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")))
+                if item.get("website_id"):
+                    await self.live_product_stock(website, item)
+                caption = product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")), item.get("variant_price_summary", ""))
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
@@ -1023,7 +1108,7 @@ class DatabaseTools:
                 content_type = content_type.split(";")[0].lower()
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
-            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")))
+            caption = product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
             sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
@@ -1074,6 +1159,7 @@ class DatabaseTools:
                             row["price"] = float(row["price"])
                         if row["regular_price"] is not None:
                             row["regular_price"] = float(row["regular_price"])
+                        row["variant_price_summary"] = self.product_price_summary(row)
                 return {"ok": True, "results": rows}
             if name == "book_appointment":
                 name_value = str(arguments.get("customer_name", "")).strip()[:150]
