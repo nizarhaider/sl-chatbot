@@ -143,7 +143,7 @@ async def match_chat_image(client, part, photo_data, text, products, assessment)
         candidates = [group[0] for group in product_candidates if group]
     prompt = ('The first image is the customer photo. Compare it directly with every labelled catalogue photo that follows. '
               'The visual description and category are fallible clues; do not let them override what you see in either image. Compare each visible garment component separately. A catalogue product may match the shorts, skirt, top or other distinct piece in a styled outfit even when other garments are also visible. Do not treat a top and shorts as a jumpsuit unless they are visibly joined. Do not require the model, pose, background or full outfit to be identical. '
-              'Return an exact match when a catalogue photo shows the same visible garment piece with matching construction and distinctive details. Otherwise return up to three genuinely similar products, ranked by visual resemblance and matching garment component, then colour and style. Do not repeat an exact item in similar_matches. Do not infer stock. '
+              'Return only the product name in each match, without the catalogue photo label or details. Return an exact match when a catalogue photo shows the same visible garment piece with matching construction and distinctive details. Otherwise return up to three genuinely similar products, ranked by visual resemblance and matching garment component, then colour and style. Do not repeat an exact item in similar_matches. Do not infer stock. '
               'Visual clues only: construction=' + assessment.get('construction', 'unclear') + ', components=' + json.dumps(assessment.get('components', []), ensure_ascii=False) + ', description=' + assessment['description'] + ', keywords=' + assessment['keywords'] + '. Customer message: ' + text[:1000])
     contents = [part, prompt]
     for item in candidates:
@@ -154,16 +154,20 @@ async def match_chat_image(client, part, photo_data, text, products, assessment)
             model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
             contents=contents,
             config=genai.types.GenerateContentConfig(
-                max_output_tokens=200,
+                max_output_tokens=1024,
                 response_mime_type='application/json',
                 response_json_schema={'type': 'object', 'properties': {'matches': {'type': 'array', 'items': {'type': 'string'}}, 'similar_matches': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['matches', 'similar_matches']},
             ),
         )
         assessment = json.loads(result.text or '{}')
-        exact = [name for name in assessment.get('matches', []) if isinstance(name, str) and name in names][:1]
-        similar = list(dict.fromkeys(name for name in assessment.get('similar_matches', []) if isinstance(name, str) and name in names and name not in exact))[:3]
+        def product_name(value):
+            return next((name for name in names if isinstance(value, str) and (value == name or value.startswith(name + ' | catalogue photo '))), None)
+
+        exact = [name for value in assessment.get('matches', []) if (name := product_name(value))][:1]
+        similar = list(dict.fromkeys(name for value in assessment.get('similar_matches', []) if (name := product_name(value)) and name not in exact))[:3]
         return {'matches': exact, 'similar_matches': similar}
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
+        logger.exception('Could not match WhatsApp image to catalogue')
         return {'matches': [], 'similar_matches': []}
 
 
