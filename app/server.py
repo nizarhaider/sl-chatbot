@@ -245,7 +245,7 @@ def resolve_product_photo(text, history, products):
     latest = next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
     normalized = normalized_product_text(text)
     attachment_placeholder = text.strip().casefold() in {'[photo attached]', '[image attached]'}
-    direct = not attachment_placeholder and bool(re.search(r'\b(photo|pic|picture|image|show|see|send)\b|පින්තූර|படம்', text, re.IGNORECASE))
+    direct = not attachment_placeholder and bool(re.search(r'\b(photo|pic|picture|image|show|see)\b|පින්තූර|படம்', text, re.IGNORECASE))
     offer = bool(re.search(r'\b(photo|pic|picture|image)\b', latest, re.IGNORECASE))
     affirmative = re.sub(r'[^\w\s]', '', text.casefold()).strip() in {'ow', 'oww', 'hari', 'yes', 'yep', 'yeah', 'ok', 'okay', 'sure', 'ewanna'}
     choice = re.fullmatch(r'\s*([1-3])\s*', text)
