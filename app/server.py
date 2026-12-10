@@ -186,6 +186,33 @@ def products_mentioned(value, products):
     return list(dict.fromkeys(name for _, _, name in sorted(selected)))
 
 
+def photo_stock_caption(product, offer_chart):
+    groups = {}
+    for variant in product.get('variant_stock') or []:
+        if variant.get('in_stock') is not True:
+            continue
+        options = variant.get('options') or []
+        size = next((str(option.get('value', '')).strip().strip('"') for option in options if 'size' in str(option.get('name', '')).casefold()), '')
+        if not size:
+            continue
+        size = re.sub(r'^uk\s*0*(\d+)$', r'UK \1', size, flags=re.IGNORECASE)
+        details = ', '.join(str(option.get('value', '')).strip().strip('"') for option in options if 'size' not in str(option.get('name', '')).casefold() and option.get('value'))
+        groups.setdefault(details, set()).add(size)
+    caption = f"This is the {product['name']}."
+    if groups:
+        caption += ' In-stock sizes:'
+        for details, sizes in groups.items():
+            ordered = sorted(sizes, key=lambda size: (int(match.group()) if (match := re.search(r'\d+', size)) else 999, size))
+            caption += f" {details + ': ' if details else ''}{', '.join(ordered)}."
+    elif product.get('variant_stock') and all(v.get('in_stock') is False for v in product['variant_stock']):
+        caption += ' This item is currently out of stock.'
+    else:
+        caption += ' I cannot confirm the available sizes right now.'
+    if offer_chart:
+        caption += ' Would you like me to send the size chart?'
+    return caption
+
+
 def variant_stock_fallback(text, products, history):
     if len(products) != 1:
         return ''
@@ -1144,7 +1171,7 @@ def create_bridge_app():
             if product.get('website_id') and not product.get('stock_fresh'):
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
-        selected = [p for p in selected if p.get('website_id') and (stock_request or price_request or not p.get('stock_fresh'))]
+        selected = [p for p in selected if p.get('website_id') and (has_image or stock_request or price_request or not p.get('stock_fresh'))]
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         photo_options = []
         if has_image:
@@ -1312,9 +1339,10 @@ def create_bridge_app():
                 task.add_done_callback(call_state.archive_tasks.discard)
             if knowledge_image and not chart_requested:
                 knowledge_image = ''
-            if isavra and knowledge_image and 'size chart' in knowledge_image.casefold() and re.search(r'\bblazer\b', search_context, re.IGNORECASE):
+            chart_context = text + ' ' + next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
+            if isavra and knowledge_image and 'size chart' in knowledge_image.casefold() and re.search(r'\bblazer\b', chart_context, re.IGNORECASE):
                 knowledge_image = ''
-            if isavra and chart_requested and not re.search(r'\bblazer\b', search_context, re.IGNORECASE):
+            if isavra and chart_requested and not re.search(r'\bblazer\b', chart_context, re.IGNORECASE):
                 chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
                 if chart:
                     knowledge_image = chart['name']
@@ -1334,11 +1362,7 @@ def create_bridge_app():
                     reply = 'Sorry, I missed that. How can I help you with Isavra?'
             if has_image and photo_options and photo_options[0] in image_assessment['matches']:
                 product = next(p for p in products if p['name'] == photo_options[0])
-                variants = product.get('variant_stock')
-                available = any(v.get('in_stock') is True for v in variants if isinstance(v, dict)) if variants else product.get('website_in_stock') is True
-                caption = f"This is the {product['name']}."
-                if available:
-                    caption += ' It is available; availability depends on size and colour.'
+                caption = photo_stock_caption(product, isavra and 'blazer' not in product['name'].casefold())
                 reply = await localize_chat_reply(request.app.state.chat_client, caption, history, text)
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
