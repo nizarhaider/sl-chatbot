@@ -65,19 +65,19 @@ async def describe_chat_image(client, part, text):
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
-            contents=[part, 'Inspect the clothes in the photo and describe each visible garment separately, especially the top and lower-body item. Say whether they appear to be separate pieces, one joined garment, or unclear. Identify shorts, trousers, skirts and dresses from their visible construction; do not infer a jumpsuit from styling, overlap, or a shirt worn with shorts. Include each garment’s colour and distinctive details. Do not guess a product name or stock. Customer message: ' + text[:1000]],
+            contents=[part, 'Inspect the clothes in the photo and describe each visible garment separately, especially the top and lower-body item. Say whether they appear to be separate pieces, one joined garment, or unclear. Identify shorts, trousers, skirts and dresses from their visible construction; do not infer a jumpsuit from styling, overlap, or a shirt worn with shorts. Include each garment’s colour and distinctive details. Transcribe the product name printed on the image, if any, exactly as written; otherwise use an empty string. Do not guess a product name or stock. Customer message: ' + text[:1000]],
             config=genai.types.GenerateContentConfig(
-                max_output_tokens=200,
+                max_output_tokens=512,
                 response_mime_type='application/json',
-                response_json_schema={'type': 'object', 'properties': {'garment_type': {'type': 'string', 'enum': ['jumpsuit', 'dress', 'skirt', 'shorts', 'pants', 'top', 'set', 'other']}, 'construction': {'type': 'string', 'enum': ['one_piece', 'separate_pieces', 'unclear']}, 'components': {'type': 'array', 'items': {'type': 'string'}}, 'primary_color': {'type': 'string'}, 'description': {'type': 'string'}, 'keywords': {'type': 'string'}}, 'required': ['garment_type', 'construction', 'components', 'primary_color', 'description', 'keywords']},
+                response_json_schema={'type': 'object', 'properties': {'garment_type': {'type': 'string', 'enum': ['jumpsuit', 'dress', 'skirt', 'shorts', 'pants', 'top', 'set', 'other']}, 'construction': {'type': 'string', 'enum': ['one_piece', 'separate_pieces', 'unclear']}, 'components': {'type': 'array', 'items': {'type': 'string'}}, 'primary_color': {'type': 'string'}, 'description': {'type': 'string'}, 'keywords': {'type': 'string'}, 'product_label': {'type': 'string'}}, 'required': ['garment_type', 'construction', 'components', 'primary_color', 'description', 'keywords', 'product_label']},
             ),
         )
         assessment = json.loads(result.text or '{}')
         components = assessment.get('components')
         components = [item[:160] for item in components if isinstance(item, str)][:5] if isinstance(components, list) else []
-        return {'garment_type': str(assessment.get('garment_type', 'other')).casefold(), 'construction': str(assessment.get('construction', 'unclear')).casefold(), 'components': components, 'primary_color': str(assessment.get('primary_color', '')).casefold()[:60], 'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'matches': []}
+        return {'garment_type': str(assessment.get('garment_type', 'other')).casefold(), 'construction': str(assessment.get('construction', 'unclear')).casefold(), 'components': components, 'primary_color': str(assessment.get('primary_color', '')).casefold()[:60], 'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'product_label': str(assessment.get('product_label', ''))[:160], 'matches': []}
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
-        return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'matches': []}
+        return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
 async def match_chat_image(client, part, photo_data, text, products, assessment):
@@ -143,8 +143,8 @@ async def match_chat_image(client, part, photo_data, text, products, assessment)
         candidates = [group[0] for group in product_candidates if group]
     prompt = ('The first image is the customer photo. Compare it directly with every labelled catalogue photo that follows. '
               'The visual description and category are fallible clues; do not let them override what you see in either image. Compare each visible garment component separately. A catalogue product may match the shorts, skirt, top or other distinct piece in a styled outfit even when other garments are also visible. Do not treat a top and shorts as a jumpsuit unless they are visibly joined. Do not require the model, pose, background or full outfit to be identical. '
-              'Return only the product name in each match, without the catalogue photo label or details. Return an exact match when a catalogue photo shows the same visible garment piece with matching construction and distinctive details. Otherwise return up to three genuinely similar products, ranked by visual resemblance and matching garment component, then colour and style. Do not repeat an exact item in similar_matches. Do not infer stock. '
-              'Visual clues only: construction=' + assessment.get('construction', 'unclear') + ', components=' + json.dumps(assessment.get('components', []), ensure_ascii=False) + ', description=' + assessment['description'] + ', keywords=' + assessment['keywords'] + '. Customer message: ' + text[:1000])
+              'If the photo has a product label, focus on the labelled garment, not other pieces the model is wearing. A separate garment matching the labelled product is an exact match even if the rest of the outfit is different. Return only the product name in each match, without the catalogue photo label or details. Return an exact match when a catalogue photo shows the same visible garment piece with matching construction and distinctive details. Otherwise return up to three genuinely similar products, ranked by visual resemblance and matching garment component, then colour and style. Do not repeat an exact item in similar_matches. Do not infer stock. '
+              'Visual clues only: construction=' + assessment.get('construction', 'unclear') + ', components=' + json.dumps(assessment.get('components', []), ensure_ascii=False) + ', product label=' + assessment.get('product_label', '') + ', description=' + assessment['description'] + ', keywords=' + assessment['keywords'] + '. Customer message: ' + text[:1000])
     contents = [part, prompt]
     for item in candidates:
         product = item['item']
@@ -159,12 +159,19 @@ async def match_chat_image(client, part, photo_data, text, products, assessment)
                 response_json_schema={'type': 'object', 'properties': {'matches': {'type': 'array', 'items': {'type': 'string'}}, 'similar_matches': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['matches', 'similar_matches']},
             ),
         )
+        label = assessment.get('product_label', '')
         assessment = json.loads(result.text or '{}')
         def product_name(value):
             return next((name for name in names if isinstance(value, str) and (value == name or value.startswith(name + ' | catalogue photo '))), None)
 
         exact = [name for value in assessment.get('matches', []) if (name := product_name(value))][:1]
         similar = list(dict.fromkeys(name for value in assessment.get('similar_matches', []) if (name := product_name(value)) and name not in exact))[:3]
+        def label_words(value):
+            return [word.removesuffix('s') for word in re.findall(r'[a-z0-9]+', value.casefold())]
+
+        labelled = [name for name in [*exact, *similar] if label_words(label) and label_words(name) == label_words(label)]
+        if len(labelled) == 1:
+            return {'matches': labelled, 'similar_matches': []}
         return {'matches': exact, 'similar_matches': similar}
     except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
         logger.exception('Could not match WhatsApp image to catalogue')
@@ -1202,7 +1209,7 @@ def create_bridge_app():
         instructions.append('When variant_price_summary is present, state which selected piece or option each price applies to. Never present the lowest parent or set price as the total price for all pieces. If component-level prices are unavailable, say the price depends on the selected piece and do not imply the lowest price covers the full set.')
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
-            instructions.append('A customer photo is a request to identify the item. If the exact item is in stock, say so briefly and offer only that item; its photo will be sent. Do not add alternatives. If the exact item is unavailable or there is no exact match, offer at most three in-stock similar items and send their photos. Never call a similar item an exact match. If there are no supported in-stock options, ask for the item name or a clearer photo.')
+            instructions.append('A customer photo is a request to identify the item. If the exact item is in stock, say so briefly and offer only that item; its photo will be sent. Do not add alternatives. If there is no exact match, offer relevant in-stock similar items and send their photos. Present them naturally without saying there is no exact match. Never call a similar item an exact match. If there are no supported in-stock options, ask for the item name or a clearer photo.')
             if image_error:
                 instructions.append('The attached photo could not be viewed; ask the customer to describe it.')
             else:
