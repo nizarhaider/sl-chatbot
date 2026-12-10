@@ -16,6 +16,7 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 import httpx
+import imagehash
 import phonenumbers
 import psycopg
 from google import genai
@@ -729,6 +730,33 @@ class DatabaseTools:
         if not products or len(products) > 2000:
             raise ValueError("No complete catalogue found or catalogue exceeds 2,000 products")
 
+        def existing_images():
+            with connection() as db:
+                return {row["url"] for row in db.execute("select i.url from portal_product_images i join portal_products p on p.id=i.product_id where p.customer_id=%s", (customer_id,)).fetchall()}
+
+        existing = await asyncio.to_thread(existing_images)
+        urls = {url for p in products for url in p.get("images", []) if url not in existing}
+        semaphore = asyncio.Semaphore(12)
+
+        async def download_image(url):
+            try:
+                async with semaphore:
+                    data, kind, _ = await public_get(url, 5_000_000)
+                if not kind.startswith("image/"):
+                    return url, None
+                with Image.open(BytesIO(data)) as image:
+                    image = ImageOps.exif_transpose(image).convert("RGB")
+                    digest = str(imagehash.phash(image))
+                    image.thumbnail((768, 768))
+                    output = BytesIO()
+                    image.save(output, format="JPEG", quality=85)
+                return url, (output.getvalue(), digest)
+            except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
+                logger.warning("Could not index product image: %s", url)
+                return url, None
+
+        downloaded = dict(await asyncio.gather(*(download_image(url) for url in urls)))
+
         def save():
             with connection() as db:
                 db.execute("select id from customers where id=%s for update", (customer_id,))
@@ -751,6 +779,14 @@ class DatabaseTools:
                         (customer_id, html.unescape(str(p["name"]))[:200], str(p["sku"] or "")[:100], description,
                          str(p["category"] or "Product")[:100], p["price"], p.get("regular_price", p["price"]), str(p["currency"] or "")[:10],
                          0 if p["available"] is False else None, source_id, image_url, json.dumps(image_urls), p["available"], json.dumps(p.get("variant_stock"))))
+                    product_id = db.execute("select id from portal_products where customer_id=%s and website_id=%s", (customer_id, source_id)).fetchone()["id"]
+                    db.execute("delete from portal_product_images where product_id=%s and not (url=any(%s))", (product_id, image_urls))
+                    for url in image_urls:
+                        if downloaded.get(url):
+                            data, digest = downloaded[url]
+                            db.execute("insert into portal_product_images(product_id,url,image,image_hash) values(%s,%s,%s,%s) on conflict(product_id,url) do update set image=excluded.image,image_hash=excluded.image_hash", (product_id, url, data, digest))
+                        elif url in existing:
+                            db.execute("insert into portal_product_images(product_id,url,image,image_hash) select %s,url,image,image_hash from portal_product_images where url=%s and product_id in (select id from portal_products where customer_id=%s) limit 1 on conflict do nothing", (product_id, url, customer_id))
                 if complete:
                     db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
                 db.execute("insert into portal_events(customer_id,action,detail) values(%s,'catalogue.website_refresh',%s)", (customer_id, f"{len(products)} products from {source}"))
@@ -916,6 +952,14 @@ class DatabaseTools:
         if product:
             product["variant_price_summary"] = self.product_price_summary(product)
         return product
+
+    async def product_images(self, customer_id):
+        def load():
+            with connection() as db:
+                return db.execute("""select p.name,p.category,left(p.description,400) as description,i.url,i.image,i.image_hash
+                    from portal_product_images i join portal_products p on p.id=i.product_id
+                    where p.customer_id=%s and p.status='active'""", (customer_id,)).fetchall()
+        return await asyncio.to_thread(load)
 
     async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():

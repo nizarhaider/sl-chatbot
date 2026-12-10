@@ -52,7 +52,6 @@ from app.tools import (
     DatabaseTools,
     close_pool,
     connection,
-    public_get,
     valid_order_phone,
     whatsapp_api,
 )
@@ -80,45 +79,19 @@ async def describe_chat_image(client, part, text):
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
-async def match_chat_image(client, part, photo_data, text, products, assessment):
-    grouped = {}
-    for item in products:
-        grouped.setdefault(str(item.get('category') or 'Product'), []).append(item)
-    categories = list(grouped.values())
-    products = [group[index] for index in range(max(map(len, categories), default=0)) for group in categories if index < len(group)][:40]
+async def match_chat_image(client, part, photo_data, text, images, assessment):
     try:
         with Image.open(BytesIO(photo_data)) as image:
             photo_hash = imagehash.phash(ImageOps.exif_transpose(image).convert('RGB'))
     except (OSError, ValueError):
         photo_hash = None
-    semaphore = asyncio.Semaphore(12)
-
-    async def candidate(item):
-        urls = item.get('website_images')
-        urls = urls if isinstance(urls, list) else []
-        urls = list(dict.fromkeys(str(url) for url in (urls or [item.get('website_image_url')]) if isinstance(url, str) and url.startswith(('https://', 'http://'))))
-
-        async def image_candidate(index, url):
-            try:
-                async with semaphore:
-                    data, kind, _ = await public_get(url, 2_000_000)
-                if not kind.startswith('image/'):
-                    return None
-                with Image.open(BytesIO(data)) as image:
-                    image = ImageOps.exif_transpose(image).convert('RGB')
-                    digest = imagehash.phash(image)
-                    image.thumbnail((384, 384))
-                    output = BytesIO()
-                    image.save(output, format='JPEG', quality=70)
-                    return {'name': item['name'], 'item': item, 'index': index, 'count': len(urls), 'hash': digest, 'part': genai.types.Part.from_bytes(data=output.getvalue(), mime_type='image/jpeg')}
-            except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
-                return None
-
-        return [entry for entry in await asyncio.gather(*(image_candidate(index, url) for index, url in enumerate(urls, 1))) if entry]
-
-    product_candidates = await asyncio.gather(*(candidate(item) for item in products))
-    candidates = [entry for group in product_candidates for entry in group]
-    names = list(dict.fromkeys(item['name'] for item, images in zip(products, product_candidates) if images))
+    candidates = []
+    for image in images:
+        item = {'name': image['name'], 'category': image['category'], 'description': image['description']}
+        candidates.append({'name': image['name'], 'item': item, 'index': 1, 'count': 1,
+                           'hash': imagehash.hex_to_hash(image['image_hash']),
+                           'part': genai.types.Part.from_bytes(data=bytes(image['image']), mime_type='image/jpeg')})
+    names = list(dict.fromkeys(item['name'] for item in candidates))
     if not candidates:
         return {'matches': [], 'similar_matches': []}
     if photo_hash is not None:
@@ -128,19 +101,9 @@ async def match_chat_image(client, part, photo_data, text, products, assessment)
         best_names = list(dict.fromkeys(item['name'] for item in candidates if item['distance'] == best_distance))
         if best_distance <= 3 and len(best_names) == 1:
             return {'matches': best_names, 'similar_matches': []}
-        primary = [group[0] for group in product_candidates if group]
-        primary_keys = {(item['name'], item['index']) for item in primary}
-        alternates = sorted((item for item in candidates if (item['name'], item['index']) not in primary_keys), key=lambda item: item['distance'])[:20]
-        shortlisted = []
-        seen = set()
-        for item in [*primary, *alternates]:
-            key = (item['name'], item['index'])
-            if key not in seen:
-                seen.add(key)
-                shortlisted.append(item)
-        candidates = shortlisted
+        candidates = sorted(candidates, key=lambda item: item['distance'])[:40]
     else:
-        candidates = [group[0] for group in product_candidates if group]
+        candidates = candidates[:40]
     prompt = ('The first image is the customer photo. Compare it directly with every labelled catalogue photo that follows. '
               'The visual description and category are fallible clues; do not let them override what you see in either image. Compare each visible garment component separately. A catalogue product may match the shorts, skirt, top or other distinct piece in a styled outfit even when other garments are also visible. Do not treat a top and shorts as a jumpsuit unless they are visibly joined. Do not require the model, pose, background or full outfit to be identical. '
               'If the photo has a product label, focus on the labelled garment, not other pieces the model is wearing. A separate garment matching the labelled product is an exact match even if the rest of the outfit is different. Return only the product name in each match, without the catalogue photo label or details. Return an exact match when a catalogue photo shows the same visible garment piece with matching construction and distinctive details. Otherwise return up to three genuinely similar products, ranked by visual resemblance and matching garment component, then colour and style. Do not repeat an exact item in similar_matches. Do not infer stock. '
@@ -1106,8 +1069,9 @@ def create_bridge_app():
         if image_parts:
             image_assessment = await describe_chat_image(request.app.state.chat_client, image_parts[0], text)
             candidate_data = await tools.text_reply_data(connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
-            candidates = candidate_data[1]['products'][:40] if candidate_data else references['products']
-            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_parts[0], image_bytes, text, candidates, image_assessment))
+            candidates = candidate_data[1]['products'] if candidate_data else references['products']
+            images = await tools.product_images(link['customer_id'])
+            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_parts[0], image_bytes, text, images, image_assessment))
             await save_chat_image_context(connection_id, message_id, image_assessment, text)
             product_names = [*image_assessment['matches'], *image_assessment['similar_matches']]
             refined_query = ' '.join(part for part in (text, image_assessment['description'], image_assessment['keywords'], *product_names) if part)
