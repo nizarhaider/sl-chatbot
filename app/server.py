@@ -1406,6 +1406,7 @@ def create_bridge_app():
                         reply += '\nSorry, I could not send every photo just now.'
                         localize_reply = True
                     elif single_photo_reply:
+                        await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, reply, 'sent', 'image-reply:' + message_id, message_id, source='linked_device')
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     logger.exception('Similar product photo delivery failed')
