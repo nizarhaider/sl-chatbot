@@ -1182,9 +1182,7 @@ def create_bridge_app():
             similar_in_stock = []
             for name in image_assessment['matches']:
                 product = by_name.get(name)
-                variants = product.get('variant_stock') if product else None
-                in_stock = any(v.get('in_stock') is True for v in variants if isinstance(v, dict)) if variants else bool(product and product.get('website_in_stock') is True)
-                if product and product.get('image_available') and in_stock:
+                if product and product.get('image_available'):
                     exact_in_stock.append(name)
             if exact_in_stock:
                 photo_options = exact_in_stock[:1]
@@ -1363,6 +1361,14 @@ def create_bridge_app():
                     reply = 'Hi! How can I help you today?'
                 elif not reply:
                     reply = 'Sorry, I missed that. How can I help you with Isavra?'
+            if has_image and photo_options and photo_options[0] in image_assessment['matches']:
+                product = next(p for p in products if p['name'] == photo_options[0])
+                variants = product.get('variant_stock')
+                available = any(v.get('in_stock') is True for v in variants if isinstance(v, dict)) if variants else product.get('website_in_stock') is True
+                caption = f"This is the {product['name']}."
+                if available:
+                    caption += ' It is available; availability depends on size and colour.'
+                reply = await localize_chat_reply(request.app.state.chat_client, caption, history, text)
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
                 if document:
