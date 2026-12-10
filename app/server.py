@@ -279,7 +279,7 @@ def chart_was_requested(text, history):
     query = bool(re.search(r'\bsize\s*(chart|guide|table)\b|\bmeasurement\s*(chart|guide|table)\b', text, re.IGNORECASE))
     if query:
         return True
-    answer = re.sub(r'[^\w\s]', '', text.casefold()).strip()
+    answer = re.sub(r'\bplease\b', '', re.sub(r'[^\w\s]', '', text.casefold())).strip()
     if answer not in {'ow', 'oww', 'yes', 'yep', 'yeah', 'ok', 'okay', 'sure', 'ewanna'}:
         return False
     latest = next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
