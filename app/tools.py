@@ -868,7 +868,7 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 rows = db.execute(
-                    """select direction,body from portal_messages
+                    """select direction,body,provider_message_id from portal_messages
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
                          and created_at>now()-interval '2 days'
@@ -876,7 +876,7 @@ class DatabaseTools:
                     (connection_id, phone, exclude_message_id),
                 ).fetchall()
                 return [
-                    {"role": "user" if row["direction"] == "inbound" else "model", "text": row["body"]}
+                    {"role": "user" if row["direction"] == "inbound" else "model", "text": row["body"], "photo_reply": str(row["provider_message_id"] or "").startswith("image-reply:")}
                     for row in reversed(rows)
                 ]
 
