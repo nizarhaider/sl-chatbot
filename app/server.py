@@ -99,8 +99,8 @@ async def match_chat_image(client, part, photo_data, text, images, assessment):
             item['distance'] = photo_hash - item['hash']
         best_distance = min(item['distance'] for item in candidates)
         best_names = list(dict.fromkeys(item['name'] for item in candidates if item['distance'] == best_distance))
-        if best_distance <= 3 and len(best_names) == 1:
-            return {'matches': best_names, 'similar_matches': []}
+        if best_distance <= 3:
+            return {'matches': best_names if len(best_names) == 1 else [], 'similar_matches': []}
         candidates = sorted(candidates, key=lambda item: item['distance'])[:40]
     else:
         candidates = candidates[:40]
