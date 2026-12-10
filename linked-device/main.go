@@ -73,6 +73,7 @@ type manager struct {
 }
 
 type linkedSession struct {
+	labelMu     sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
 	client      *whatsmeow.Client
@@ -718,6 +719,14 @@ func (m *manager) persistManual(ctx context.Context, id string, jid types.JID, e
 
 func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabled bool) error {
 	m.mu.Lock()
+	session := m.sessions[id]
+	m.mu.Unlock()
+	if session == nil {
+		return errors.New("WhatsApp session is not ready")
+	}
+	session.labelMu.Lock()
+	defer session.labelMu.Unlock()
+	m.mu.Lock()
 	s := m.sessions[id]
 	if s == nil || s.client == nil || !s.labelsReady {
 		m.mu.Unlock()
@@ -736,14 +745,30 @@ func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabl
 		if !enabled {
 			delete(s.manualPeers, key)
 		}
-		m.mu.Unlock()
 		if !enabled {
+			m.mu.Unlock()
 			return m.persistManual(ctx, id, jid, false)
 		}
-		return errors.New("WhatsApp Manual label does not exist")
+		maxID := 0
+		for existing := range s.labels {
+			if value, err := strconv.Atoi(existing); err == nil && value > maxID {
+				maxID = value
+			}
+		}
+		label = strconv.Itoa(maxID + 1)
+		m.mu.Unlock()
+		if err := client.SendAppState(ctx, appstate.BuildLabelEdit(label, "Manual", 0, false)); err != nil {
+			return err
+		}
+		m.mu.Lock()
+		if m.sessions[id] != s {
+			m.mu.Unlock()
+			return errors.New("WhatsApp session changed")
+		}
+		s.labels[label] = "Manual"
 	}
 	m.mu.Unlock()
-	if m.manualChat(ctx, id, client, jid) == enabled {
+	if !enabled && !m.manualChat(ctx, id, client, jid) {
 		m.mu.Lock()
 		if m.sessions[id] == s {
 			if s.chats[key] == nil {
@@ -788,41 +813,15 @@ func (m *manager) setManual(ctx context.Context, id string, jid types.JID, enabl
 }
 
 func (m *manager) markManual(ctx context.Context, id string, jid types.JID) error {
-	m.mu.Lock()
-	s := m.sessions[id]
-	if s == nil {
-		m.mu.Unlock()
-		return errors.New("WhatsApp session is not ready")
-	}
-	key := jid.ToNonAD().String()
-	if s.manualPeers == nil {
-		s.manualPeers = map[string]bool{}
-	}
-	s.manualPeers[key] = true
-	client := s.client
-	label := ""
-	for key, name := range s.labels {
-		if strings.EqualFold(strings.TrimSpace(name), "manual") {
-			label = key
+	if err := m.setManual(ctx, id, jid, true); err != nil {
+		m.mu.Lock()
+		if s := m.sessions[id]; s != nil {
+			s.manualPeers[jid.ToNonAD().String()] = true
 		}
-	}
-	m.mu.Unlock()
-	if client == nil || label == "" {
-		return errors.New("WhatsApp Manual label is not ready; automated replies are paused for this chat")
-	}
-	if err := client.SendAppState(ctx, appstate.BuildLabelChat(jid.ToNonAD(), label, true)); err != nil {
+		m.mu.Unlock()
 		return err
 	}
-	m.mu.Lock()
-	if m.sessions[id] == s {
-		delete(s.manualPeers, key)
-		if s.chats[key] == nil {
-			s.chats[key] = map[string]bool{}
-		}
-		s.chats[key][label] = true
-	}
-	m.mu.Unlock()
-	return m.persistManual(ctx, id, jid, true)
+	return nil
 }
 
 func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsmeow.Client, event *events.Message, followup *events.Message) {
