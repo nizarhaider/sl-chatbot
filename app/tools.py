@@ -872,7 +872,7 @@ class DatabaseTools:
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
                          and created_at>now()-interval '2 days'
-                       order by created_at desc,id desc limit 12""",
+                       order by created_at desc,id desc limit 15""",
                     (connection_id, phone, exclude_message_id),
                 ).fetchall()
                 return [
