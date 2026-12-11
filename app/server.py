@@ -1216,19 +1216,23 @@ def create_bridge_app():
             model_started = time.perf_counter()
             localize_reply = False
             try:
-                model = os.environ.get('CHAT_MODEL', 'gemini-3.8-flash')
-                result = await request.app.state.chat_client.aio.models.generate_content(
-                    model=model,
-                    contents=contents,
-                    config=genai.types.GenerateContentConfig(
-                        system_instruction='\n\n'.join(part for part in instructions if part),
-                        max_output_tokens=1024,
-                        response_mime_type='application/json',
-                        response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'knowledge_image', 'chart_requested']},
-                        thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
-                    ),
-                )
-                response = json.loads(result.text or '{}')
+                result = None
+                if has_image and photo_options and photo_options[0] in image_assessment['matches']:
+                    response = {}
+                else:
+                    model = os.environ.get('CHAT_MODEL', 'gemini-3.8-flash')
+                    result = await request.app.state.chat_client.aio.models.generate_content(
+                        model=model,
+                        contents=contents,
+                        config=genai.types.GenerateContentConfig(
+                            system_instruction='\n\n'.join(part for part in instructions if part),
+                            max_output_tokens=1024,
+                            response_mime_type='application/json',
+                            response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'knowledge_image', 'chart_requested']},
+                            thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
+                        ),
+                    )
+                    response = json.loads(result.text or '{}')
                 reply = str(response.get('reply', '')).strip()
                 product_photo = str(response.get('product_photo', ''))
                 knowledge_image = str(response.get('knowledge_image', ''))
@@ -1247,13 +1251,7 @@ def create_bridge_app():
             except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as error:
                 logger.warning('WhatsApp text response failed after %.0f ms: %s', (time.perf_counter() - model_started) * 1000, type(error).__name__)
                 reply = variant_stock_fallback(text, selected, history) or 'Sorry, I could not check that just now. Please send your question again.'
-                recent_customer_text = ' '.join(item['text'] for item in history[-8:] if item['role'] == 'user') + ' ' + text
-                if re.search(r'[\u0d80-\u0dff]', recent_customer_text):
-                    reply = 'සමාවන්න, මේ මොහොතේ එය පරීක්ෂා කළ නොහැක. කරුණාකර ඔබේ ප්‍රශ්නය නැවත එවන්න.'
-                elif re.search(r'[\u0b80-\u0bff]', recent_customer_text):
-                    reply = 'மன்னிக்கவும், இப்போது அதைச் சரிபார்க்க முடியவில்லை. உங்கள் கேள்வியை மீண்டும் அனுப்பவும்.'
-                elif re.search(r'\b(oyage|oyala|thiyenawada|puluwanda|karanna|kiyanna|balaganne|nathnam|mehemai)\b', recent_customer_text, re.IGNORECASE):
-                    reply = 'Samawenna, me welawe eka check karanna bari una. Karunakara oyage prashnaya aye ewanna.'
+                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': reply, 'transcription': transcription}
             order = None if chart_requested else response.get('order')
             manual_handover = False
@@ -1308,7 +1306,7 @@ def create_bridge_app():
                     logger.warning('Order confirmation could not be validated: items=%s, payment=%s, delivery=%s', bool(items), bool(configured), delivery_method in ('delivery', 'pickup'))
                     reply = 'Sorry, I could not confirm all the order details. Could you please check the item, delivery or pickup, and payment method?'
             model_ms = (time.perf_counter() - model_started) * 1000
-            if result.usage_metadata:
+            if result and result.usage_metadata:
                 async def save_usage():
                     try:
                         await tools.record_text_usage(
