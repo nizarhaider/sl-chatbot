@@ -79,7 +79,7 @@ async def describe_chat_image(client, part, text):
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
-async def match_chat_image(client, photo_data, text, images, assessment):
+async def match_chat_image(client, photo_data, images):
     try:
         with Image.open(BytesIO(photo_data)) as image:
             image = ImageOps.exif_transpose(image).convert('RGB')
@@ -106,60 +106,16 @@ async def match_chat_image(client, photo_data, text, images, assessment):
         vector = image.get('embedding')
         if not vector or len(vector) != 768:
             continue
-        item = {'name': image['name'], 'category': image['category'], 'description': image['description']}
-        candidates.append({'name': image['name'], 'item': item, 'embedding': vector,
-                           'part': genai.types.Part.from_bytes(data=bytes(image['image']), mime_type='image/jpeg')})
-    names = list(dict.fromkeys(item['name'] for item in candidates))
+        candidates.append({'name': image['name'], 'embedding': vector})
     if not candidates:
         return {'matches': [], 'similar_matches': []}
     for item in candidates:
-        item['score'], item['query_index'] = max((sum(a * b for a, b in zip(query, item['embedding'])), index) for index, query in enumerate(query_parts))
-    ranked = sorted(candidates, key=lambda item: item['score'], reverse=True)
-    selected = []
-    selected_names = set()
-    for item in ranked:
-        if item['name'] not in selected_names:
-            selected.append(item)
-            selected_names.add(item['name'])
-        if len(selected) == 8:
-            break
-    candidates = selected
-    prompt = ('The first image is the customer photo. Compare it directly with every labelled catalogue photo that follows. '
-              'The visual description and category are fallible clues; do not let them override what you see in either image. Compare each visible garment component separately. A catalogue product may match the shorts, skirt, top or other distinct piece in a styled outfit even when other garments are also visible. Do not treat a top and shorts as a jumpsuit unless they are visibly joined. Do not require the model, pose, background or full outfit to be identical. '
-              'If the photo has a product label, focus on the labelled garment, not other pieces the model is wearing. Return only product names, without photo labels or details. Put the same product in matches when a catalogue photo shows the same garment. Otherwise put up to three closest visual alternatives in similar_matches. Do not repeat a product across lists. Do not infer stock. '
-              'Visual clues only: construction=' + assessment.get('construction', 'unclear') + ', components=' + json.dumps(assessment.get('components', []), ensure_ascii=False) + ', product label=' + assessment.get('product_label', '') + ', description=' + assessment['description'] + ', keywords=' + assessment['keywords'] + '. Customer message: ' + text[:1000])
-    query_part = genai.types.Part.from_bytes(data=query_images[candidates[0]['query_index']], mime_type='image/jpeg')
-    contents = [query_part, prompt]
+        item['score'] = max(sum(a * b for a, b in zip(query, item['embedding'])) for query in query_parts)
+    scores = {}
     for item in candidates:
-        product = item['item']
-        contents.extend([f"{item['name']} | category: {product.get('category', '')} | details: {product.get('description', '')[:400]}", item['part']])
-    try:
-        result = await client.aio.models.generate_content(
-            model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'),
-            contents=contents,
-            config=genai.types.GenerateContentConfig(
-                max_output_tokens=1024,
-                response_mime_type='application/json',
-                response_json_schema={'type': 'object', 'properties': {'matches': {'type': 'array', 'items': {'type': 'string'}}, 'similar_matches': {'type': 'array', 'items': {'type': 'string'}}}, 'required': ['matches', 'similar_matches']},
-            ),
-        )
-        label = assessment.get('product_label', '')
-        assessment = json.loads(result.text or '{}')
-        def product_name(value):
-            return next((name for name in names if isinstance(value, str) and value == name), None)
-
-        exact = [name for value in assessment.get('matches', []) if (name := product_name(value))][:1]
-        similar = list(dict.fromkeys(name for value in assessment.get('similar_matches', []) if (name := product_name(value)) and name not in exact))[:3]
-        def label_words(value):
-            return [word.removesuffix('s') for word in re.findall(r'[a-z0-9]+', value.casefold())]
-
-        labelled = [name for name in [*exact, *similar] if label_words(label) and label_words(name) == label_words(label)]
-        if len(labelled) == 1:
-            return {'matches': labelled, 'similar_matches': []}
-        return {'matches': exact, 'similar_matches': similar}
-    except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
-        logger.exception('Could not match WhatsApp image to catalogue')
-        return {'matches': [], 'similar_matches': []}
+        scores[item['name']] = max(scores.get(item['name'], -1), item['score'])
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    return {'matches': ranked[:1], 'similar_matches': ranked[1:4]}
 
 
 async def save_chat_image_context(connection_id, message_id, assessment, text):
@@ -1108,7 +1064,7 @@ def create_bridge_app():
             candidate_data = await tools.text_reply_data(connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
             candidates = candidate_data[1]['products'] if candidate_data else references['products']
             images = await tools.product_images(link['customer_id'])
-            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_bytes, text, images, image_assessment))
+            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_bytes, images))
             await save_chat_image_context(connection_id, message_id, image_assessment, text)
             product_names = [*image_assessment['matches'], *image_assessment['similar_matches']]
             refined_query = ' '.join(part for part in (text, image_assessment['description'], image_assessment['keywords'], *product_names) if part)

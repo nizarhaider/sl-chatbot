@@ -1003,7 +1003,7 @@ class DatabaseTools:
         await self.ensure_product_image_embeddings(customer_id)
         def load():
             with connection() as db:
-                return db.execute("""select p.name,p.category,left(p.description,400) as description,i.url,i.image,i.embedding
+                return db.execute("""select p.name,i.embedding
                     from portal_product_images i join portal_products p on p.id=i.product_id
                     where p.customer_id=%s and p.status='active'""", (customer_id,)).fetchall()
         return await asyncio.to_thread(load)
