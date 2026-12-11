@@ -1074,7 +1074,7 @@ def create_bridge_app():
         history = await tools.message_history(connection_id, peer, message_id)
         if has_image and history and history[-1]['role'] == 'user' and history[-1]['text'] == text:
             history = history[:-1]
-        if not has_image and not re.search(r'\w', text, re.UNICODE) and history and history[-1]['role'] == 'model':
+        if not has_image and re.fullmatch(r'[\s.,!?;:…—–_~\-]+', text):
             return {'reply': '', 'transcription': transcription}
         lookup_query = '\n'.join([text[:500], *(item['text'] for item in reversed(history[-8:]))])
         data = await tools.text_reply_data(connection_id, lookup_query[:3000], photo_hint)
