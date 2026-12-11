@@ -1003,7 +1003,8 @@ def create_bridge_app():
         sender_phone = str(body.get('sender_phone', ''))
         caller_phone = valid_order_phone('+' + sender_phone) if re.fullmatch(r'\d{7,15}', sender_phone) else ''
         has_audio = body.get('audio_attached') == 'true'
-        if not re.fullmatch(r'[0-9a-f-]{36}', connection_id) or not isinstance(peer, str) or not peer or len(peer) > 80 or not isinstance(message_id, str) or not message_id or len(message_id) > 128 or not isinstance(text, str) or (not text.strip() and not has_audio) or len(text) > 16000:
+        has_image = body.get('image_attached') == 'true'
+        if not re.fullmatch(r'[0-9a-f-]{36}', connection_id) or not isinstance(peer, str) or not peer or len(peer) > 80 or not isinstance(message_id, str) or not message_id or len(message_id) > 128 or not isinstance(text, str) or (not text.strip() and not has_audio and not has_image) or len(text) > 16000:
             raise HTTPException(status_code=400)
         transcription = ''
         if has_audio:
@@ -1027,7 +1028,6 @@ def create_bridge_app():
             except (binascii.Error, genai_errors.APIError, OSError, RuntimeError, TimeoutError, ValueError):
                 return {'reply': 'Sorry, I could not hear that voice note clearly. Please send it again or type your question.'}
         tools = DatabaseTools()
-        has_image = body.get('image_attached') == 'true'
         image_parts = []
         image_bytes = b''
         image_error = False
