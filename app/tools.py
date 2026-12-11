@@ -4,6 +4,7 @@ import html
 import ipaddress
 import json
 import logging
+import math
 import os
 import re
 import socket
@@ -16,7 +17,6 @@ from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
 import httpx
-import imagehash
 import phonenumbers
 import psycopg
 from google import genai
@@ -72,6 +72,19 @@ def connection():
                 )
                 _pool.open(wait=True, timeout=10)
     return _pool.connection()
+
+
+async def image_embedding(client, data):
+    result = await client.aio.models.embed_content(
+        model=os.environ.get("IMAGE_EMBEDDING_MODEL", "gemini-embedding-2"),
+        contents=genai.types.Part.from_bytes(data=data, mime_type="image/jpeg"),
+        config=genai.types.EmbedContentConfig(output_dimensionality=768),
+    )
+    values = result.embeddings[0].values
+    norm = math.sqrt(math.fsum(value * value for value in values))
+    if len(values) != 768 or not norm:
+        raise ValueError("Invalid image embedding")
+    return [value / norm for value in values]
 
 
 def close_pool():
@@ -461,6 +474,39 @@ def website_product(product, url):
 
 
 class DatabaseTools:
+    async def ensure_product_image_embeddings(self, customer_id):
+        def load():
+            with connection() as db:
+                return db.execute("""select i.product_id,i.url,i.image from portal_product_images i
+                    join portal_products p on p.id=i.product_id where p.customer_id=%s and i.embedding is null""", (customer_id,)).fetchall()
+
+        rows = await asyncio.to_thread(load)
+        if not rows:
+            return 0
+        client = genai.Client(api_key=os.environ["GEMINI_API_KEY"])
+        semaphore = asyncio.Semaphore(4)
+
+        async def embed(row):
+            async with semaphore:
+                try:
+                    return row["product_id"], row["url"], await image_embedding(client, bytes(row["image"]))
+                except (genai.errors.APIError, IndexError, OSError, RuntimeError, TimeoutError, ValueError):
+                    logger.warning("Could not embed product image: %s", row["url"], exc_info=True)
+                    return None
+
+        try:
+            results = await asyncio.gather(*(embed(row) for row in rows))
+        finally:
+            await client.aio.aclose()
+        embeddings = [item for item in results if item]
+        if embeddings:
+            def save():
+                with connection() as db:
+                    for product_id, url, vector in embeddings:
+                        db.execute("update portal_product_images set embedding=%s where product_id=%s and url=%s and embedding is null", (Jsonb(vector), product_id, url))
+            await asyncio.to_thread(save)
+        return len(embeddings)
+
     async def website_search(self, website, query):
         domain = (urlsplit(website).hostname or "").lower().removeprefix("www.")
         if not domain or not query.strip():
@@ -746,11 +792,10 @@ class DatabaseTools:
                     return url, None
                 with Image.open(BytesIO(data)) as image:
                     image = ImageOps.exif_transpose(image).convert("RGB")
-                    digest = str(imagehash.phash(image))
                     image.thumbnail((768, 768))
                     output = BytesIO()
                     image.save(output, format="JPEG", quality=85)
-                return url, (output.getvalue(), digest)
+                return url, output.getvalue()
             except (aiohttp.ClientError, OSError, ValueError, TimeoutError):
                 logger.warning("Could not index product image: %s", url)
                 return url, None
@@ -783,15 +828,16 @@ class DatabaseTools:
                     db.execute("delete from portal_product_images where product_id=%s and not (url=any(%s))", (product_id, image_urls))
                     for url in image_urls:
                         if downloaded.get(url):
-                            data, digest = downloaded[url]
-                            db.execute("insert into portal_product_images(product_id,url,image,image_hash) values(%s,%s,%s,%s) on conflict(product_id,url) do update set image=excluded.image,image_hash=excluded.image_hash", (product_id, url, data, digest))
+                            db.execute("insert into portal_product_images(product_id,url,image) values(%s,%s,%s) on conflict(product_id,url) do nothing", (product_id, url, downloaded[url]))
                         elif url in existing:
-                            db.execute("insert into portal_product_images(product_id,url,image,image_hash) select %s,url,image,image_hash from portal_product_images where url=%s and product_id in (select id from portal_products where customer_id=%s) limit 1 on conflict do nothing", (product_id, url, customer_id))
+                            db.execute("insert into portal_product_images(product_id,url,image,embedding) select %s,url,image,embedding from portal_product_images where url=%s and product_id in (select id from portal_products where customer_id=%s) limit 1 on conflict do nothing", (product_id, url, customer_id))
                 if complete:
                     db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
                 db.execute("insert into portal_events(customer_id,action,detail) values(%s,'catalogue.website_refresh',%s)", (customer_id, f"{len(products)} products from {source}"))
                 return {"count": len(products), "source": source, "complete": complete}
-        return await asyncio.to_thread(save)
+        result = await asyncio.to_thread(save)
+        await self.ensure_product_image_embeddings(customer_id)
+        return result
 
     async def website_url(self, customer_id):
         def load():
@@ -954,9 +1000,10 @@ class DatabaseTools:
         return product
 
     async def product_images(self, customer_id):
+        await self.ensure_product_image_embeddings(customer_id)
         def load():
             with connection() as db:
-                return db.execute("""select p.name,p.category,left(p.description,400) as description,i.url,i.image,i.image_hash
+                return db.execute("""select p.name,p.category,left(p.description,400) as description,i.url,i.image,i.embedding
                     from portal_product_images i join portal_products p on p.id=i.product_id
                     where p.customer_id=%s and p.status='active'""", (customer_id,)).fetchall()
         return await asyncio.to_thread(load)
