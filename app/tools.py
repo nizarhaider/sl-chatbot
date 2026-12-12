@@ -270,10 +270,11 @@ VOICE_TOOLS = [
     ),
     FunctionSchema(
         "create_order",
-        "Record an order request after the caller confirms the product and contact number. Include their name if given; a first name is enough.",
+        "Record an order only after confirming the customer's name, valid phone, exact item, delivery address or pickup location, payment method and final approval.",
         {
-            "customer_name": {"type": "string", "description": "Name the caller gave, if any; a first name is enough."},
+            "customer_name": {"type": "string", "description": "Confirmed customer name; a first name or nickname is enough."},
             "customer_phone": {"type": "string", "description": "The number confirmed in the order summary; omit to use the calling number."},
+            "phone_confirmed": {"type": "boolean", "description": "True only after the customer confirms the number."},
             "items": {
                 "type": "array",
                 "items": {
@@ -291,7 +292,7 @@ VOICE_TOOLS = [
             "payment_method": {"type": "string"},
             "notes": {"type": "string"},
         },
-        ["items", "order_confirmed"],
+        ["customer_name", "phone_confirmed", "items", "delivery_address", "payment_method", "order_confirmed"],
     ),
     FunctionSchema(
         "create_ticket",
@@ -313,7 +314,7 @@ VOICE_TOOLS = [
     FunctionSchema(
         "send_product_image",
         "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
-        {"product_name": {"type": "string"}},
+        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send up to three gallery photos of this same product when front and back views were requested."}},
         ["product_name"],
     ),
     FunctionSchema(
@@ -1169,7 +1170,7 @@ class DatabaseTools:
         def load():
             with connection() as db:
                 return db.execute(
-                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_id,website_variant_stock as variant_stock from portal_products
+                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_images,website_id,website_variant_stock as variant_stock from portal_products
                        where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
                        and lower(name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
@@ -1219,7 +1220,20 @@ class DatabaseTools:
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
             caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
-            sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+            urls = product.get("website_images") if arguments.get("all_views") else []
+            urls = list(dict.fromkeys(url for url in [product.get("website_image_url", ""), *(urls if isinstance(urls, list) else [])] if url))[:3]
+            sent_count = 0
+            for index, url in enumerate(urls):
+                try:
+                    data, image_type, _ = await public_get(url, 5000000)
+                    image_type = image_type.split(";")[0].lower()
+                    if image_type in ("image/jpeg", "image/png"):
+                        sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
+                except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+                    continue
+            sent = sent_count == len(urls) and sent_count > 0
+            if not urls:
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
         return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
@@ -1349,8 +1363,14 @@ class DatabaseTools:
                     phone = ""
                 if not phone:
                     return {"ok": False, "code": "invalid_phone", "error": "The phone number did not validate. Tell the caller it is invalid and ask them to provide it again. Do not repeat the full order summary."}
+                if not customer:
+                    return {"ok": False, "code": "name_missing", "error": "The customer's name is required. Ask what name to use; a first name or nickname is enough."}
+                if arguments.get("phone_confirmed") is not True:
+                    return {"ok": False, "code": "phone_unconfirmed", "error": "The phone number must be read back and confirmed before placing the order."}
                 if arguments.get("order_confirmed") is not True:
                     return {"ok": False, "code": "not_confirmed", "error": "The caller did not confirm the order. Do not place it or ask for confirmation again."}
+                if not str(arguments.get("delivery_address", "")).strip():
+                    return {"ok": False, "code": "address_missing", "error": "A delivery address or pickup location is required. Ask which applies and collect the location."}
                 payment_method = str(arguments.get("payment_method", "")).strip()
                 selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment_method.casefold()), None)
                 raw_items = arguments.get("items")
@@ -1366,6 +1386,8 @@ class DatabaseTools:
                     items.append({"name": str(item["name"]).strip()[:200], "quantity": quantity, "details": str(item.get("details", "")).strip()[:500]})
                 if payment_method and not selected_method:
                     return {"ok": False, "code": "payment_unavailable", "error": "That payment method is not configured. Tell the caller it is unavailable and offer only configured methods. Payment can be confirmed later if they prefer."}
+                if not selected_method:
+                    return {"ok": False, "code": "payment_missing", "error": "A configured payment method must be selected before placing the order. Ask which listed method they prefer."}
                 if selected_method and "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
                     return {"ok": False, "code": "payment_details_missing", "error": "Bank transfer is selected but its payment instructions are not configured. Explain this and ask whether they prefer another configured method or to confirm payment later."}
                 products = db.execute(
