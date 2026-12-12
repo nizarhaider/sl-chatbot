@@ -237,9 +237,10 @@ def resolve_product_photo(text, history, products):
     normalized = normalized_product_text(text)
     attachment_placeholder = text.strip().casefold() in {'[photo attached]', '[image attached]'}
     direct = not attachment_placeholder and bool(re.search(r'\b(photo|pic|picture|image|show|see)\b|පින්තූර|படம்', text, re.IGNORECASE))
+    both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
     offer = bool(re.search(r'\b(photo|pic|picture|image)\b', latest, re.IGNORECASE))
     choice = re.fullmatch(r'\s*([1-3])\s*', text)
-    if not (direct or offer and choice):
+    if not (direct or both_views or offer and choice):
         return False, '', False
     exact = products_mentioned(text, products)
     if len(exact) == 1:
@@ -247,7 +248,6 @@ def resolve_product_photo(text, history, products):
     if len(exact) > 1:
         return True, '', True
     recent = products_mentioned(latest, products)
-    both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
     if choice and len(recent) >= int(choice.group(1)):
         return True, recent[int(choice.group(1)) - 1], False
     if (not direct or both_views) and len(recent) == 1:
@@ -1262,10 +1262,10 @@ def create_bridge_app():
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 delivery_method = str(order.get('delivery_method', '')).casefold().strip()
                 delivery_address = str(order.get('delivery_address', '')).strip()
-                valid = valid and bool(configured) and delivery_method in ('delivery', 'pickup') and (delivery_method != 'delivery' or bool(delivery_address))
+                valid = valid and bool(configured) and delivery_method in ('delivery', 'pickup') and bool(delivery_address)
                 if valid:
                     context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
-                    order.update(customer_name=name, customer_phone=order.get('customer_phone') or caller_phone, phone_confirmed=True, order_confirmed=True, delivery_address=delivery_address if delivery_method == 'delivery' else 'Pickup: Kiribathgoda', notes=(str(order.get('notes', '')).strip() + f'\nFulfillment: {delivery_method}').strip())
+                    order.update(customer_name=name, customer_phone=order.get('customer_phone') or caller_phone, phone_confirmed=True, order_confirmed=True, delivery_address=delivery_address, notes=(str(order.get('notes', '')).strip() + f'\nFulfillment: {delivery_method}').strip())
                     placed = await tools.execute('create_order', order, context)
                     if placed.get('ok'):
                         manual_handover = True
