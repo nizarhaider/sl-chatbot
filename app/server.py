@@ -1342,6 +1342,20 @@ def create_bridge_app():
                 product = next(p for p in products if p['name'] == photo_options[0])
                 caption = photo_stock_caption(product, isavra and 'blazer' not in product['name'].casefold())
                 reply = await localize_chat_reply(request.app.state.chat_client, caption, history, text)
+            elif has_image and image_assessment['matches']:
+                exact_name = image_assessment['matches'][0]
+                exact_product = next((p for p in products if p.get('name') == exact_name), None)
+                variants = exact_product.get('variant_stock') or [] if exact_product else []
+                unavailable = exact_product and (
+                    exact_product.get('website_in_stock') is False
+                    or (exact_product.get('stock') is not None and exact_product['stock'] <= 0)
+                    or (variants and all(variant.get('in_stock') is False for variant in variants))
+                )
+                if unavailable:
+                    caption = f'The photo matches the {exact_name}, which is currently out of stock.'
+                    if photo_options:
+                        caption += ' I found similar in-stock items; their photos are below.'
+                    reply = await localize_chat_reply(request.app.state.chat_client, caption, history, text)
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
                 if document:
