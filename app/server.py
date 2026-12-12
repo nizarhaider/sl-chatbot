@@ -869,6 +869,31 @@ def create_app():
                 await app.state.calls.handle_change(value)
         return Response("EVENT_RECEIVED")
 
+    @app.post("/catalog-dev/webhook/{customer_id}")
+    async def catalog_dev_webhook(customer_id: str, request: Request):
+        allowed = {value.strip() for value in os.environ.get("CATALOG_DEV_CUSTOMERS", "").split(",") if value.strip()}
+        secret = os.environ.get("CATALOG_DEV_WEBHOOK_SECRET", "")
+        if not secret or customer_id not in allowed:
+            raise HTTPException(404, "Catalog webhook unavailable")
+        body = await request.body()
+        if len(body) > 5_000_000:
+            raise HTTPException(413, "Webhook payload too large")
+        signature = base64.b64encode(hmac.new(secret.encode(), body, hashlib.sha256).digest()).decode()
+        if not hmac.compare_digest(signature, request.headers.get("x-wc-webhook-signature", "")):
+            raise HTTPException(403, "Invalid signature")
+        topic = request.headers.get("x-wc-webhook-topic", "")
+        try:
+            payload = json.loads(body)
+            from app.catalog_dev import apply_woocommerce_webhook, cache_webhook_images
+
+            await asyncio.to_thread(apply_woocommerce_webhook, customer_id, topic, payload)
+            if topic != "product.deleted" and not payload.get("parent_id"):
+                asyncio.create_task(cache_webhook_images(customer_id, str(payload["id"]), [image["src"] for image in payload.get("images", []) if isinstance(image, dict) and image.get("src", "").startswith(("http://", "https://"))]))
+        except (ValueError, TypeError, KeyError, psycopg.Error) as error:
+            logger.warning("dev catalog webhook failed topic=%s error=%s", topic, type(error).__name__)
+            raise HTTPException(503, "Catalog update failed") from error
+        return {"received": True}
+
     @app.post("/cases/call")
     @app.post("/outbound/call")
     async def callback(request: Request):
@@ -979,17 +1004,10 @@ def create_bridge_app():
         app.state.chat_client = genai.Client(api_key=os.environ['GEMINI_API_KEY'])
         retries = asyncio.create_task(retry_notifications())
         catalogue = asyncio.create_task(refresh_catalogue())
-        dev_catalogue = None
-        if os.environ.get('CATALOG_DEV_SYNC') == '1':
-            from app.catalog_dev import refresh_dev_catalogue
-
-            dev_catalogue = asyncio.create_task(refresh_dev_catalogue())
         yield
         retries.cancel()
         catalogue.cancel()
-        if dev_catalogue:
-            dev_catalogue.cancel()
-        await asyncio.gather(*(task for task in (retries, catalogue, dev_catalogue) if task), return_exceptions=True)
+        await asyncio.gather(retries, catalogue, return_exceptions=True)
         await app.state.chat_client.aio.aclose()
         await call_state.close()
         close_pool()
@@ -1011,7 +1029,15 @@ def create_bridge_app():
         if not isinstance(customer, str) or not re.fullmatch(r'[0-9a-f-]{36}', customer):
             raise HTTPException(status_code=400)
         try:
-            website = body.get('website') or (await DatabaseTools().website_url(customer) if body.get('kind') != 'knowledge' else '')
+            kind = body.get('kind')
+            if kind == 'dev-products':
+                allowed = {value.strip() for value in os.environ.get('CATALOG_DEV_CUSTOMERS', '').split(',') if value.strip()}
+                if customer not in allowed:
+                    raise ValueError('Development catalogue import is not enabled')
+                from app.catalog_dev import sync_woocommerce
+                website = await DatabaseTools().website_url(customer)
+                return await sync_woocommerce(customer, website)
+            website = body.get('website') or (await DatabaseTools().website_url(customer) if kind != 'knowledge' else '')
             if not isinstance(website, str) or len(website) > 800:
                 raise ValueError('Invalid website')
             if body.get('kind') == 'knowledge':
