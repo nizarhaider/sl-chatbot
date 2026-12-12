@@ -1162,6 +1162,7 @@ def create_bridge_app():
         selected = [p for p in selected if p.get('website_id') and (has_image or stock_request or price_request or not p.get('stock_fresh'))]
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         photo_options = []
+        photo_preface = False
         request_both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
         if has_image:
             photo_options = photo_options_for_assessment(image_assessment, products)
@@ -1355,6 +1356,7 @@ def create_bridge_app():
                     caption = f'The photo matches the {exact_name}, which is currently out of stock.'
                     if photo_options:
                         caption += ' I found similar in-stock items; their photos are below.'
+                        photo_preface = True
                     reply = await localize_chat_reply(request.app.state.chat_client, caption, history, text)
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
@@ -1384,6 +1386,9 @@ def create_bridge_app():
                             return {'reply': '', 'transcription': transcription}
                     photo_context = CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id)
                     photo_results = []
+                    if photo_preface and await whatsapp_api.send_linked_text(connection_id, recipient, reply):
+                        await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, reply, 'sent', 'photo-preface:' + message_id, message_id, source='linked_device')
+                        reply = ''
                     single_photo_reply = has_image and len(photo_options) == 1 and bool(reply)
                     for name in photo_options:
                         photo_args = {'product_name': name, 'brief': True, 'all_views': request_both_views}
