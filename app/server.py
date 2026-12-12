@@ -692,9 +692,18 @@ class Calls:
                         return
 
                     async def prepare():
-                        context = await self.inbound_context(
-                            call_id, event.get("from", "")
+                        caller_phone = event.get("from") or next(
+                            (
+                                contact.get("wa_id", "")
+                                for contact in value.get("contacts", [])
+                                if re.fullmatch(
+                                    r"\+?[0-9]{7,15}",
+                                    str(contact.get("wa_id", "")),
+                                )
+                            ),
+                            "",
                         )
+                        context = await self.inbound_context(call_id, caller_phone)
                         return context, await DatabaseTools().agent_config(context)
 
                     prepared = asyncio.create_task(prepare())
