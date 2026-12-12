@@ -1011,6 +1011,12 @@ def create_bridge_app():
         if not isinstance(customer, str) or not re.fullmatch(r'[0-9a-f-]{36}', customer):
             raise HTTPException(status_code=400)
         try:
+            if body.get('kind') == 'dev-products':
+                allowed = {value.strip() for value in os.environ.get('CATALOG_DEV_CUSTOMERS', '').split(',') if value.strip()}
+                if customer not in allowed:
+                    raise ValueError('Development catalogue import is not enabled')
+                from app.catalog_dev import sync_woocommerce
+                return await sync_woocommerce(customer, await DatabaseTools().website_url(customer), full=True)
             website = body.get('website') or (await DatabaseTools().website_url(customer) if body.get('kind') != 'knowledge' else '')
             if not isinstance(website, str) or len(website) > 800:
                 raise ValueError('Invalid website')
