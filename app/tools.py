@@ -98,6 +98,17 @@ def agent_ids():
     return os.environ["VOICE_AGENT_ID"], os.environ["VOICE_CUSTOMER_ID"]
 
 
+def catalogue_tables(customer_id=None):
+    dev_customers = {value.strip() for value in os.environ.get("CATALOG_DEV_CUSTOMERS", "").split(",") if value.strip()}
+    if os.environ.get("CATALOG_DEV_READS") == "1" and customer_id and customer_id in dev_customers:
+        return "portal_catalog_dev_products", "portal_catalog_dev_images"
+    return "portal_products", "portal_product_images"
+
+
+def uses_dev_catalogue(customer_id):
+    return catalogue_tables(str(customer_id) if customer_id else None)[0] == "portal_catalog_dev_products"
+
+
 def valid_order_phone(value):
     try:
         number = phonenumbers.parse(str(value or ""), "LK")
@@ -476,10 +487,11 @@ def website_product(product, url):
 
 class DatabaseTools:
     async def ensure_product_image_embeddings(self, customer_id):
+        products_table, images_table = catalogue_tables(customer_id)
         def load():
             with connection() as db:
-                return db.execute("""select i.product_id,i.url,i.image from portal_product_images i
-                    join portal_products p on p.id=i.product_id where p.customer_id=%s and i.embedding is null""", (customer_id,)).fetchall()
+                return db.execute(f"""select i.product_id,i.url,i.image from {images_table} i
+                    join {products_table} p on p.id=i.product_id where p.customer_id=%s and i.embedding is null""", (customer_id,)).fetchall()
 
         rows = await asyncio.to_thread(load)
         if not rows:
@@ -504,7 +516,7 @@ class DatabaseTools:
             def save():
                 with connection() as db:
                     for product_id, url, vector in embeddings:
-                        db.execute("update portal_product_images set embedding=%s where product_id=%s and url=%s and embedding is null", (Jsonb(vector), product_id, url))
+                        db.execute(f"update {images_table} set embedding=%s where product_id=%s and url=%s and embedding is null", (Jsonb(vector), product_id, url))
             await asyncio.to_thread(save)
         return len(embeddings)
 
@@ -988,11 +1000,12 @@ class DatabaseTools:
         return variant_price_summary(product.get("variant_stock"), product.get("currency", ""))
 
     async def recent_product(self, customer_id, history):
+        products_table, _ = catalogue_tables(customer_id)
         def load():
             with connection() as db:
                 return db.execute(
-                    """select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
-                       from portal_products where customer_id=%s and status='active' and length(name)>3 and position(lower(name) in lower(%s))>0 order by length(name) desc limit 1""",
+                    f"""select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(website_image_url<>'') as image_available
+                       from {products_table} where customer_id=%s and status='active' and length(name)>3 and position(lower(name) in lower(%s))>0 order by length(name) desc limit 1""",
                     (customer_id, history),
                 ).fetchone()
         product = await asyncio.to_thread(load)
@@ -1001,11 +1014,12 @@ class DatabaseTools:
         return product
 
     async def product_images(self, customer_id):
+        products_table, images_table = catalogue_tables(customer_id)
         await self.ensure_product_image_embeddings(customer_id)
         def load():
             with connection() as db:
-                return db.execute("""select p.name,i.embedding
-                    from portal_product_images i join portal_products p on p.id=i.product_id
+                return db.execute(f"""select p.name,i.embedding
+                    from {images_table} i join {products_table} p on p.id=i.product_id
                     where p.customer_id=%s and p.status='active'""", (customer_id,)).fetchall()
         return await asyncio.to_thread(load)
 
@@ -1016,9 +1030,14 @@ class DatabaseTools:
             size_query = bool(re.search(r'\b(size|sizes|sizing|measurement|measurements|waist|bust|hip|chest|shoulder|fit|xs|small|medium|large|xl)\b', query, re.IGNORECASE))
             size_chart_name = "%size chart%"
             with connection() as db:
+                products_table, _ = catalogue_tables()
+                if os.environ.get("CATALOG_DEV_READS") == "1" and os.environ.get("CATALOG_DEV_CUSTOMERS"):
+                    link_row = db.execute("select customer_id::text from portal_whatsapp_links where id=%s", (connection_id,)).fetchone()
+                    products_table, _ = catalogue_tables(link_row["customer_id"] if link_row else None)
+                product_url_select = "product_url" if products_table == "portal_catalog_dev_products" else "''::text as product_url"
                 link = db.execute(
-                    """with link as (
-                           select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.business_name as company_name,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
+                    f"""with link as (
+                           select l.agent_id::text,l.customer_id::text,l.message_reply_instructions,a.persona,a.text_reply_instructions,a.tools,c.business_name as company_name,c.portal_tools,c.website_url,coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{{"name":"Cash on delivery","details":""}}]'::jsonb) as payment_methods
                            from portal_whatsapp_links l join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
                            join customers c on c.id=l.customer_id
                            left join portal_notification_settings s on s.customer_id=c.id
@@ -1032,8 +1051,8 @@ class DatabaseTools:
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
-                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available,website_image_url,website_images
-                           from portal_products where customer_id=link.customer_id::uuid and status='active'
+                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(website_image_url<>'') as image_available,website_image_url,website_images,{product_url_select}
+                           from {products_table} where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                            order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
                          ) p),'[]'::jsonb) as products from link""",
@@ -1057,12 +1076,13 @@ class DatabaseTools:
                 if context and context.agent_id
                 else agent_ids()
             )
+            products_table, _ = catalogue_tables(str(customer_id))
             with connection() as db:
                 row = db.execute(
-                    """select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
+                        f"""select a.name,a.company_name,a.languages,a.tools,a.max_calls,a.version,c.portal_tools,
                               a.greeting,a.persona,a.system_prompt,
-                              coalesce((select array_agg(distinct p.category order by p.category) from portal_products p where p.customer_id=a.customer_id and p.status='active'),'{}') as product_categories,
-                              coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{"name":"Cash on delivery","details":""}]'::jsonb) as payment_methods
+                              coalesce((select array_agg(distinct p.category order by p.category) from {products_table} p where p.customer_id=a.customer_id and p.status='active'),'{{}}') as product_categories,
+                              coalesce(s.bank_transfer_details,'') as bank_transfer_details,coalesce(s.payment_methods,'[{{"name":"Cash on delivery","details":""}}]'::jsonb) as payment_methods
                        from portal_agents a join customers c on c.id=a.customer_id
                        left join portal_notification_settings s on s.customer_id=c.id
                        where a.id=%s and a.customer_id=%s and a.status<>'archived'""",
@@ -1140,9 +1160,9 @@ class DatabaseTools:
                     self.website_url(context.customer_id),
                 )
                 rows = result.get("results", [])
-                if arguments.get("check_stock", True):
+                if arguments.get("check_stock", True) and not uses_dev_catalogue(context.customer_id):
                     await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
-                if not rows and website:
+                if not rows and website and not uses_dev_catalogue(context.customer_id):
                     result["website"] = await self.website_search(website, str(arguments.get("query", "")))
                     fallback_products = result["website"].get("products", []) if isinstance(result["website"], dict) else []
                     if arguments.get("check_stock", True):
@@ -1167,12 +1187,19 @@ class DatabaseTools:
 
     async def send_product_image(self, arguments, context):
         product_name = str(arguments.get("product_name", "")).strip()[:200]
+        products_table, images_table = catalogue_tables(context.customer_id)
+        is_dev_catalogue = products_table == "portal_catalog_dev_products"
+        image_select = "i.image" if is_dev_catalogue else "p.image"
+        image_type_select = "i.image_type" if is_dev_catalogue else "p.image_type"
+        product_url_select = "p.product_url" if products_table == "portal_catalog_dev_products" else "''::text as product_url"
+        image_available = "i.image is not null" if is_dev_catalogue else "p.image is not null"
         def load():
             with connection() as db:
                 return db.execute(
-                            """select name,price,regular_price,currency,description,image,image_type,website_image_url,website_images,website_id,website_variant_stock as variant_stock from portal_products
-                       where customer_id=%s and status='active' and (image is not null or website_image_url<>'')
-                       and lower(name)=lower(%s) limit 1""",
+                            f"""select p.id,p.name,p.price,p.regular_price,p.currency,p.description,{image_select} as image,{image_type_select},p.website_image_url,p.website_images,p.website_id,p.website_variant_stock as variant_stock,{product_url_select} from {products_table} p
+                       left join {images_table} i on i.product_id=p.id and i.url=p.website_image_url
+                       where p.customer_id=%s and p.status='active' and ({image_available} or p.website_image_url<>'')
+                       and lower(p.name)=lower(%s) limit 1""",
                     (context.customer_id, product_name),
                 ).fetchone()
         product = await asyncio.to_thread(load)
@@ -1180,7 +1207,7 @@ class DatabaseTools:
             product["variant_price_summary"] = variant_price_summary(product.get("variant_stock"), product.get("currency", ""))
         if not product:
             website = await self.website_url(context.customer_id)
-            item = await self.website_search(website, product_name) if website else None
+            item = await self.website_search(website, product_name) if website and not uses_dev_catalogue(context.customer_id) else None
             if item and "products" in item:
                 item = next((p for p in item["products"] if p.get("name", "").casefold() == product_name.casefold()), None)
             if not item or item.get("name", "").casefold() != product_name.casefold() or not item.get("image_url"):
@@ -1202,9 +1229,9 @@ class DatabaseTools:
         try:
             website = await self.website_url(context.customer_id)
             if website:
-                if product.get("website_id"):
+                if product.get("website_id") and not uses_dev_catalogue(context.customer_id):
                     await self.live_product_stock(website, product)
-                item = await self.website_search(website, product["name"])
+                item = {"url": product.get("product_url")} if uses_dev_catalogue(context.customer_id) else await self.website_search(website, product["name"])
                 if item and "products" in item:
                     item = next((candidate for candidate in item["products"] if candidate.get("name", "").casefold() == product["name"].casefold()), None)
                 if isinstance(item, dict) and item.get("name", "").casefold() == product["name"].casefold():
@@ -1222,10 +1249,21 @@ class DatabaseTools:
             caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
             urls = product.get("website_images") if arguments.get("all_views") else []
             urls = list(dict.fromkeys(url for url in [product.get("website_image_url", ""), *(urls if isinstance(urls, list) else [])] if url))[:3]
+            cached_images = {}
+            if is_dev_catalogue and urls:
+                def load_cached_images():
+                    with connection() as db:
+                        return db.execute("select url,image,image_type from portal_catalog_dev_images where product_id=%s and url=any(%s)", (product["id"], urls)).fetchall()
+                cached_images = {row["url"]: (bytes(row["image"]), row["image_type"]) for row in await asyncio.to_thread(load_cached_images)}
             sent_count = 0
             for index, url in enumerate(urls):
                 try:
-                    data, image_type, _ = await public_get(url, 5000000)
+                    if url in cached_images:
+                        data, image_type = cached_images[url]
+                    elif index == 0:
+                        data, image_type = content, content_type
+                    else:
+                        data, image_type, _ = await public_get(url, 5000000)
                     image_type = image_type.split(";")[0].lower()
                     if image_type in ("image/jpeg", "image/png"):
                         sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
@@ -1242,6 +1280,7 @@ class DatabaseTools:
         agent_id, customer_id = (
             (context.agent_id, context.customer_id) if context.agent_id else agent_ids()
         )
+        products_table, _ = catalogue_tables(str(customer_id))
         with connection() as db:
             if name in ("search_knowledge", "search_products"):
                 query = str(arguments.get("query", ""))[:500]
@@ -1263,15 +1302,15 @@ class DatabaseTools:
                 else:
                     if query.strip() == "*":
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
-                               from portal_products where customer_id=%s and status='active'
+                            f"""select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(website_image_url<>'') as image_available
+                               from {products_table} where customer_id=%s and status='active'
                                order by updated_at desc""",
                             (customer_id,),
                         ).fetchall()
                     else:
                         rows = db.execute(
-                            """select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available
-                               from portal_products where customer_id=%s and status='active'
+                            f"""select name,sku,description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(website_image_url<>'') as image_available
+                               from {products_table} where customer_id=%s and status='active'
                                and (to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku)
                                     @@ websearch_to_tsquery('simple',%s) or name ilike %s)
                                order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc
@@ -1391,7 +1430,7 @@ class DatabaseTools:
                 if selected_method and "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
                     return {"ok": False, "code": "payment_details_missing", "error": "Bank transfer is selected but its payment instructions are not configured. Explain this and ask whether they prefer another configured method or to confirm payment later."}
                 products = db.execute(
-                    """select name,stock,website_in_stock from portal_products
+                    f"""select name,stock,website_in_stock from {products_table}
                        where customer_id=%s and status='active' and name=any(%s)""",
                     (customer_id, [item["name"] for item in items]),
                 ).fetchall()

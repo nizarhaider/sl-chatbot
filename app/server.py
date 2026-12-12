@@ -52,6 +52,7 @@ from app.tools import (
     close_pool,
     connection,
     image_embedding,
+    uses_dev_catalogue,
     valid_order_phone,
     whatsapp_api,
 )
@@ -978,10 +979,17 @@ def create_bridge_app():
         app.state.chat_client = genai.Client(api_key=os.environ['GEMINI_API_KEY'])
         retries = asyncio.create_task(retry_notifications())
         catalogue = asyncio.create_task(refresh_catalogue())
+        dev_catalogue = None
+        if os.environ.get('CATALOG_DEV_SYNC') == '1':
+            from app.catalog_dev import refresh_dev_catalogue
+
+            dev_catalogue = asyncio.create_task(refresh_dev_catalogue())
         yield
         retries.cancel()
         catalogue.cancel()
-        await asyncio.gather(retries, catalogue, return_exceptions=True)
+        if dev_catalogue:
+            dev_catalogue.cancel()
+        await asyncio.gather(*(task for task in (retries, catalogue, dev_catalogue) if task), return_exceptions=True)
         await app.state.chat_client.aio.aclose()
         await call_state.close()
         close_pool()
@@ -1024,6 +1032,14 @@ def create_bridge_app():
     @app.post('/message')
     async def linked_message(request: Request):
         started = time.perf_counter()
+        phase_ms = {'catalogue': 0.0, 'stock': 0.0, 'image': 0.0}
+
+        async def catalog_data(tools, connection_id, query, include_catalogue=False):
+            phase_started = time.perf_counter()
+            result = await tools.text_reply_data(connection_id, query, include_catalogue)
+            phase_ms['catalogue'] += (time.perf_counter() - phase_started) * 1000
+            return result
+
         secret = os.environ.get('LINKED_BRIDGE_SECRET', '')
         if not secret or not hmac.compare_digest(request.headers.get('authorization', ''), f'Bearer {secret}'):
             raise HTTPException(status_code=401)
@@ -1085,21 +1101,25 @@ def create_bridge_app():
         if not has_image and re.fullmatch(r'[\s.,!?;:…—–_~\-]+', text):
             return {'reply': '', 'transcription': transcription}
         lookup_query = '\n'.join([text[:500], *(item['text'] for item in reversed(history[-8:]))])
-        data = await tools.text_reply_data(connection_id, lookup_query[:3000], photo_hint)
+        data = await catalog_data(tools, connection_id, lookup_query[:3000], photo_hint)
         if not data:
             return {'reply': '', 'transcription': transcription}
         link, references = data
         isavra = link.get('company_name', '').casefold().startswith('isavra')
         if image_parts:
+            image_started = time.perf_counter()
             image_assessment = await describe_chat_image(request.app.state.chat_client, image_parts[0], text)
-            candidate_data = await tools.text_reply_data(connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
+            phase_ms['image'] += (time.perf_counter() - image_started) * 1000
+            candidate_data = await catalog_data(tools, connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
             candidates = candidate_data[1]['products'] if candidate_data else references['products']
+            image_started = time.perf_counter()
             images = await tools.product_images(link['customer_id'])
             image_assessment.update(await match_chat_image(request.app.state.chat_client, image_bytes, images))
+            phase_ms['image'] += (time.perf_counter() - image_started) * 1000
             await save_chat_image_context(connection_id, message_id, image_assessment, text)
             product_names = [*image_assessment['matches'], *image_assessment['similar_matches']]
             refined_query = ' '.join(part for part in (text, image_assessment['description'], image_assessment['keywords'], *product_names) if part)
-            refined = await tools.text_reply_data(connection_id, refined_query[:500])
+            refined = await catalog_data(tools, connection_id, refined_query[:500])
             if refined:
                 matched = [p for p in candidates if p['name'] in product_names]
                 link, references = refined
@@ -1122,7 +1142,9 @@ def create_bridge_app():
             stock_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
             customer_query = '\n'.join([text[:500], *(item['text'] for item in history[-8:] if item['role'] == 'user')])
             stock_query = '\n'.join((*image_assessment['matches'], image_assessment['description'], image_assessment['keywords'], customer_query))
+            stock_started = time.perf_counter()
             stock_result = await tools.execute('search_products', {'query': stock_query[:1000], 'check_stock': stock_request}, stock_context)
+            phase_ms['stock'] += (time.perf_counter() - stock_started) * 1000
             if stock_result.get('ok') and stock_result.get('results'):
                 live_products = stock_result['results']
                 live_stock_names = {product['name'] for product in live_products if product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None)}
@@ -1160,13 +1182,16 @@ def create_bridge_app():
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
         selected = [p for p in selected if p.get('website_id') and (has_image or stock_request or price_request or not p.get('stock_fresh'))]
-        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
+        if not uses_dev_catalogue(link['customer_id']):
+            stock_started = time.perf_counter()
+            await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
+            phase_ms['stock'] += (time.perf_counter() - stock_started) * 1000
         photo_options = []
         photo_preface = False
         request_both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
         if has_image:
             photo_options = photo_options_for_assessment(image_assessment, products)
-        if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
+        if not uses_dev_catalogue(link['customer_id']) and link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
             if website:
                 references['website'] = website
@@ -1430,6 +1455,8 @@ def create_bridge_app():
             if localize_reply:
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
             elapsed_ms = (time.perf_counter() - started) * 1000
+            if os.environ.get('CATALOG_DEV_METRICS') == '1':
+                logger.info('catalog experiment message mode=%s image=%s stock_question=%s catalogue_ms=%.0f stock_ms=%.0f image_ms=%.0f model_ms=%.0f total_ms=%.0f', 'dev' if uses_dev_catalogue(link['customer_id']) else 'current', has_image, stock_request, phase_ms['catalogue'], phase_ms['stock'], phase_ms['image'], model_ms, elapsed_ms)
             if elapsed_ms > 10000:
                 logger.warning('Slow WhatsApp reply: total %.0f ms, setup %.0f ms, lock wait %.0f ms, model %.0f ms, remaining %.0f ms', elapsed_ms, references_ms, lock_wait_ms, model_ms, elapsed_ms - references_ms - lock_wait_ms - model_ms)
             return {'reply': reply, 'transcription': transcription, 'manual_handover': manual_handover}
