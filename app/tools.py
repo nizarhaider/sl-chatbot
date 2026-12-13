@@ -87,6 +87,31 @@ async def image_embedding(client, data):
     return [value / norm for value in values]
 
 
+async def select_gallery_views(images):
+    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options={"timeout": 20000, "retry_options": {"attempts": 1}})
+    contents = ["Inspect every photo visually. Select the clearest front-facing photo and a true rear-facing photo that shows the garment's back construction when one exists; a side angle is not a substitute for a back view. Add one other distinct angle only if useful. Prefer garment views over close-ups or another color in the same pose. Return the selected 1-based photo numbers as JSON, with at least two photos."]
+    for index, (_, image, image_type) in enumerate(images, 1):
+        contents.extend((f"Photo {index}", genai.types.Part.from_bytes(data=image, mime_type=image_type)))
+    try:
+        result = await client.aio.models.generate_content(
+            model=os.environ.get("IMAGE_CHAT_MODEL", "gemini-3.1-flash-lite"),
+            contents=contents,
+            config=genai.types.GenerateContentConfig(
+                max_output_tokens=100,
+                response_mime_type="application/json",
+                response_json_schema={"type": "object", "properties": {"photo_numbers": {"type": "array", "items": {"type": "integer"}}}, "required": ["photo_numbers"]},
+            ),
+        )
+        numbers = json.loads(result.text or "{}").get("photo_numbers", [])
+        indices = list(dict.fromkeys(number - 1 for number in numbers if isinstance(number, int) and 1 <= number <= len(images)))
+        return indices[:3] if len(indices) > 1 else list(range(min(len(images), 8)))
+    except (genai.errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
+        logger.exception("Could not select product gallery views")
+        return list(range(min(len(images), 8)))
+    finally:
+        await client.aio.aclose()
+
+
 def close_pool():
     global _pool
     if _pool:
@@ -1220,20 +1245,33 @@ class DatabaseTools:
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
             caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
-            urls = product.get("website_images") if arguments.get("all_views") else []
-            urls = list(dict.fromkeys(url for url in [product.get("website_image_url", ""), *(urls if isinstance(urls, list) else [])] if url))[:3]
+            if not arguments.get("all_views"):
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
+            urls = product.get("website_images")
+            urls = list(dict.fromkeys(url for url in (urls if isinstance(urls, list) else []) if url))[:8]
+            if not urls:
+                urls = [product.get("website_image_url", "")]
+            urls = [url for url in urls if url]
+            if not urls:
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
             sent_count = 0
-            for index, url in enumerate(urls):
+            gallery = []
+            for url in urls:
                 try:
                     data, image_type, _ = await public_get(url, 5000000)
                     image_type = image_type.split(";")[0].lower()
                     if image_type in ("image/jpeg", "image/png"):
-                        sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
+                        gallery.append((url, data, image_type))
                 except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                     continue
-            sent = sent_count == len(urls) and sent_count > 0
-            if not urls:
-                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+            if len(gallery) > 1:
+                gallery = [gallery[index] for index in await select_gallery_views(gallery)]
+            expected_count = len(gallery)
+            for index, (_, data, image_type) in enumerate(gallery):
+                sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
+            sent = sent_count == expected_count and sent_count > 0
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
         return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
