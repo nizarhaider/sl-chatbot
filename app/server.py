@@ -237,7 +237,7 @@ def resolve_product_photo(text, history, products):
     normalized = normalized_product_text(text)
     attachment_placeholder = text.strip().casefold() in {'[photo attached]', '[image attached]'}
     direct = not attachment_placeholder and bool(re.search(r'\b(photo|pic|picture|image|show|see)\b|පින්තූර|படம்', text, re.IGNORECASE))
-    both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
+    both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b|\bback\s+side\b', text, re.IGNORECASE))
     offer = bool(re.search(r'\b(photo|pic|picture|image)\b', latest, re.IGNORECASE))
     choice = re.fullmatch(r'\s*([1-3])\s*', text)
     if not (direct or both_views or offer and choice):
@@ -250,7 +250,7 @@ def resolve_product_photo(text, history, products):
     recent = products_mentioned(latest, products)
     if choice and len(recent) >= int(choice.group(1)):
         return True, recent[int(choice.group(1)) - 1], False
-    if (not direct or both_views) and len(recent) == 1:
+    if len(recent) == 1:
         return True, recent[0], False
     words = set(normalized.split()) - {'photo', 'pic', 'picture', 'image', 'show', 'see', 'send', 'front', 'back', 'view', 'views', 'me', 'a', 'the', 'of', 'for', 'this', 'that', 'it', 'one', 'please', 'dress', 'item', 'clothes', 'eka', 'ekak'}
     if words:
@@ -1172,7 +1172,7 @@ def create_bridge_app():
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         photo_options = []
         photo_preface = False
-        request_both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b', text, re.IGNORECASE))
+        request_both_views = bool(re.search(r'\bfront(?:\s+view)?\s*(?:and|&|/)\s*back(?:\s+view)?\b|\bboth\s+views\b|\bback\s+side\b', text, re.IGNORECASE))
         if has_image:
             photo_options = photo_options_for_assessment(image_assessment, products)
         if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
@@ -1237,7 +1237,7 @@ def create_bridge_app():
                 reply = str(response.get('reply', '')).strip()
                 product_photo = str(response.get('product_photo', ''))
                 knowledge_image = str(response.get('knowledge_image', ''))
-                chart_requested = not has_image and response.get('chart_requested') is True
+                chart_requested = not has_image and not photo_requested and response.get('chart_requested') is True
                 if photo_requested:
                     exact_product = next((p for p in products if p.get('name') == exact_photo), None) if exact_photo else None
                     if exact_product and exact_product.get('image_available'):
