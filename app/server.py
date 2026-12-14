@@ -347,21 +347,35 @@ def confirmed_summary_order(history, text, products, methods, caller_phone):
     payment = field("Payment Method")
     configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
     name = field("Name")
-    contact_confirmed = bool(field("Contact Number"))
-    if not name or delivery_method not in ("delivery", "pickup") or not address or not configured or not contact_confirmed:
+    contact_phone = valid_order_phone(field("Contact Number"))
+    caller_phone = valid_order_phone(caller_phone)
+    if not name or delivery_method not in ("delivery", "pickup") or not address or not configured or not contact_phone:
         return None
-    phone = valid_order_phone(field("Contact Number")) if field("Contact Number") else caller_phone
-    if not phone:
+    if caller_phone and contact_phone != caller_phone:
         return None
     return {
         "confirmed": True,
         "customer_name": name,
-        "customer_phone": phone,
+        "customer_phone": contact_phone,
         "payment_method": configured["name"],
         "delivery_method": delivery_method,
         "delivery_address": address,
         "items": [{"name": product["name"], "quantity": quantity, "details": details}],
     }
+
+
+def caller_number_confirmed(history, caller_phone):
+    caller_phone = valid_order_phone(caller_phone)
+    if not caller_phone:
+        return False
+    for index in range(len(history) - 2, -1, -1):
+        message = history[index]
+        if message["role"] != "model" or not re.search(r"(?:use|contact you on|use your)\s+(?:your\s+)?WhatsApp number", message["text"], re.IGNORECASE):
+            continue
+        next_reply = history[index + 1]
+        answer = re.sub(r"[^\w\s]", "", next_reply["text"].casefold()).strip()
+        return next_reply["role"] == "user" and bool(re.fullmatch(r"(?:yes|yep|yeah|ok(?:ay)?|sure|correct)(?:\s+(?:it(?:s| is)?\s+)?confirm(?:ed)?)?|ඔව්|ஆம்", answer))
+    return False
 
 
 async def query(sql, params=()):
@@ -1165,6 +1179,8 @@ def create_bridge_app():
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
             instructions.append(f"For an order, first answer the product question and ask whether the customer wants to place an order. Do not ask about sizes, delivery, pickup, address, or payment until they say yes. Then collect their name (first name or nickname is enough) and confirm the WhatsApp number {caller_phone} with them, or ask for and read back another valid number. Verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the full address. Offer the configured payment methods and require their choice. For Isavra pickup, record Kiribathgoda. The exact street address or landmark is not in saved information; never invent one. If asked, explain only Kiribathgoda is listed. Collect the name, confirmed number, exact item, fulfillment location and payment before asking for confirmation. Summarize each as Name, Contact Number, Item, Fulfillment, Delivery Address if applicable, and Payment Method, then ask once to place it. If any required detail is missing, ask for it and do not save the order. Only save after clear confirmation. Never claim success before saving.")
+            if caller_number_confirmed([*history, {'role': 'user', 'text': text}], caller_phone):
+                instructions.append(f"The customer has already confirmed that their WhatsApp number {caller_phone} should be used for this order. Treat it as confirmed; do not ask for number confirmation again.")
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -1223,7 +1239,9 @@ def create_bridge_app():
                 items = order.get('items') or []
                 payment_method = order.get('payment_method')
                 contact_line = re.search(r'^\s*[-•]?\s*Contact Number\s*:\s*([+\d() -]+)', previous, re.IGNORECASE | re.MULTILINE)
-                confirmed_phone = bool(contact_line and re.sub(r'\D', '', contact_line.group(1)) == phone)
+                summary_phone = valid_order_phone(contact_line.group(1)) if contact_line else ''
+                order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
+                confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
                 methods = link.get('payment_methods')
                 valid = bool(name) and bool(phone) and confirmed_phone and order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
