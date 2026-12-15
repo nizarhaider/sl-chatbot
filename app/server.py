@@ -1516,7 +1516,7 @@ def create_bridge_app():
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     return {'reply': '', 'transcription': transcription}
-            if localize_reply:
+            if localize_reply or isavra:
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
             elapsed_ms = (time.perf_counter() - started) * 1000
             if elapsed_ms > 10000:
