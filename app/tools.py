@@ -1108,6 +1108,8 @@ class DatabaseTools:
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":
             config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
+            if "create_order" in row["tools"] and "create_order" in row["portal_tools"]:
+                config["enabled_tools"].append("cancel_order")
             config.update(version=row["version"], outbound=bool(context and context.outbound))
         return config
 
@@ -1125,6 +1127,8 @@ class DatabaseTools:
             return {"ok": True, "messages": messages} if messages is not None else {"ok": False, "error": "The chat is unavailable for this call. Ask the caller what they sent."}
         if name == "end_call":
             return {"ok": True}
+        if name == "cancel_order":
+            return await asyncio.to_thread(self._execute, name, arguments, context, config)
         if name == "send_whatsapp_message":
             message = str(arguments.get("message", ""))[:4000]
             if context.connection_id:
@@ -1394,6 +1398,57 @@ class DatabaseTools:
                     (customer_id, agent_id, f"{name_value} · {service}"),
                 )
                 return {"ok": True, "appointment": row}
+            if name == "cancel_order":
+                phone = valid_order_phone(context.caller_phone)
+                if not phone:
+                    return {"ok": False, "code": "order_phone_missing"}
+                phone_digits = re.sub(r"\D", "", phone)
+                reference = str(arguments.get("order_reference", "")).strip()[:200]
+                rows = db.execute(
+                    """select id,call_id,customer_name,customer_phone,items,status,created_at
+                       from portal_orders where customer_id=%s
+                       and regexp_replace(customer_phone,'[^0-9]','','g')=%s
+                       and status in ('placed','processing') order by created_at desc limit 20""",
+                    (customer_id, phone_digits),
+                ).fetchall()
+                if reference:
+                    matches = [
+                        row for row in rows
+                        if str(row["id"]) == reference
+                        or row["call_id"] == reference
+                        or any(str(item.get("name", "")).casefold() == reference.casefold() for item in row["items"] or [])
+                    ]
+                    if not matches:
+                        return {"ok": False, "code": "order_not_found"}
+                else:
+                    matches = rows
+                if not matches:
+                    return {"ok": False, "code": "order_not_found"}
+                if len(matches) > 1:
+                    return {
+                        "ok": False,
+                        "code": "order_reference_required",
+                        "orders": [
+                            {"items": [item.get("name", "Item") for item in row["items"] or []], "date": row["created_at"].strftime("%d %b %Y")}
+                            for row in matches[:5]
+                        ],
+                    }
+                order = matches[0]
+                row = db.execute(
+                    """update portal_orders set status='cancelled',updated_at=now()
+                       where id=%s and customer_id=%s and regexp_replace(customer_phone,'[^0-9]','','g')=%s
+                         and status in ('placed','processing')
+                       returning id,agent_id,customer_name,customer_phone,items,delivery_address,payment_method,status""",
+                    (order["id"], customer_id, phone_digits),
+                ).fetchone()
+                if not row:
+                    return {"ok": False, "code": "order_not_found"}
+                row["id"] = str(row["id"])
+                db.execute(
+                    "insert into portal_events(customer_id,agent_id,action,detail) values(%s,%s,'order.cancelled',%s)",
+                    (customer_id, agent_id, f"{row['customer_name']} · {', '.join(item.get('name', 'Item') for item in row['items'] or [])}"),
+                )
+                return {"ok": True, "order": row}
             if name == "create_order":
                 customer = str(arguments.get("customer_name", "")).strip()[:150]
                 raw_phone = str(arguments.get("customer_phone", "")).strip()
