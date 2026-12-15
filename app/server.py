@@ -317,7 +317,7 @@ def order_error_reply(code, sample):
     return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
 
 
-def confirmed_summary_order(history, products, methods, caller_phone):
+def confirmed_summary_order(history, products, methods, caller_phone, fulfillment_method):
     previous = history[-1]["text"] if history and history[-1]["role"] == "model" else ""
 
     def field(label):
@@ -338,7 +338,7 @@ def confirmed_summary_order(history, products, methods, caller_phone):
     product = matches[0]
     details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
     fulfillment = field("Fulfillment")
-    delivery_method = "pickup" if re.search(r"\bpick\s*up\b", fulfillment, re.IGNORECASE) else fulfillment.casefold()
+    delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
     address = field("Delivery Address")
     if delivery_method == "pickup" and not address:
         address = re.sub(r"\b(?:pick\s*up|at|from)\b", "", fulfillment, flags=re.IGNORECASE).strip(" ,:-")
@@ -1208,7 +1208,7 @@ def create_bridge_app():
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
             instructions.append(f"For an order, first answer the product question and ask whether the customer wants to place an order. Do not ask about sizes, delivery, pickup, address, or payment until they say yes. Then collect their name (first name or nickname is enough) and confirm the WhatsApp number {caller_phone} with them, or ask for and read back another valid number. Verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the full address. Offer the configured payment methods and require their choice. For Isavra pickup, record Kiribathgoda. The exact street address or landmark is not in saved information; never invent one. If asked, explain only Kiribathgoda is listed. Collect the name, confirmed number, exact item, fulfillment location and payment before asking for confirmation. Summarize each as Name, Contact Number, Item, Fulfillment, Delivery Address if applicable, and Payment Method, then ask once to place it. If any required detail is missing, ask for it and do not save the order. Only save after clear confirmation. Never claim success before saving.")
-            instructions.append('Keep any phone number the customer has supplied or confirmed throughout the current order unless they change it. Set order_confirmation to true only when the latest customer message clearly confirms the immediately preceding complete order summary without changing any details. Interpret the message in context in any language; confirmation of a phone number alone, an ambiguous answer, a refusal, or a requested change is not confirmation to place the order.')
+            instructions.append('Keep any phone number the customer has supplied or confirmed throughout the current order unless they change it. Set order_confirmation to true only when the latest customer message clearly confirms the immediately preceding complete order summary without changing any details. Interpret the message in context in any language; confirmation of a phone number alone, an ambiguous answer, a refusal, or a requested change is not confirmation to place the order. Set order_fulfillment to the current order’s delivery or pickup choice from the conversation, or unknown if not clearly stated. Do not lose this choice when the summary gives only a location.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -1238,7 +1238,7 @@ def create_bridge_app():
                             system_instruction='\n\n'.join(part for part in instructions if part),
                             max_output_tokens=1024,
                             response_mime_type='application/json',
-                            response_json_schema={'type': 'object', 'properties': {'order_confirmation': {'type': 'boolean'}, 'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'product_photo_all_views': {'type': 'boolean'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'product_photo_all_views', 'knowledge_image', 'chart_requested', 'order_confirmation']},
+                            response_json_schema={'type': 'object', 'properties': {'order_confirmation': {'type': 'boolean'}, 'order_fulfillment': {'type': 'string', 'enum': ['pickup', 'delivery', 'unknown']}, 'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'product_photo_all_views': {'type': 'boolean'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'product_photo_all_views', 'knowledge_image', 'chart_requested', 'order_confirmation', 'order_fulfillment']},
                             thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                         ),
                     )
@@ -1258,7 +1258,7 @@ def create_bridge_app():
             order = None if chart_requested or product_photo or response.get('order_confirmation') is not True else response.get('order')
             manual_handover = False
             if can_order and not chart_requested and not product_photo and response.get('order_confirmation') is True:
-                order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone) or order
+                order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone, response.get('order_fulfillment')) or order
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
                 localize_reply = True
                 previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
