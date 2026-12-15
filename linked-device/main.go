@@ -605,7 +605,7 @@ func main() {
 		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
 		defer cancel()
 		if err = m.sendImage(ctx, connection, peer, caption, content, header.Header.Get("Content-Type")); err != nil {
-			log.Printf("product image send failed for connection %s: %v", connection, err)
+			log.Printf("product image send failed for connection %s", connection)
 			http.Error(w, "Unable to send product image", http.StatusBadGateway)
 			return
 		}
@@ -938,7 +938,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	if err != nil {
 		return
 	}
-	requestCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	requestCtx, cancel := context.WithTimeout(ctx, 150*time.Second)
 	defer cancel()
 	endpoint := "http://127.0.0.1:8098/message"
 	if manual {
@@ -950,7 +950,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	}
 	req.Header.Set("Authorization", "Bearer "+os.Getenv("LINKED_BRIDGE_SECRET"))
 	req.Header.Set("Content-Type", "application/json")
-	response, err := (&http.Client{Timeout: 60 * time.Second}).Do(req)
+	response, err := (&http.Client{Timeout: 150 * time.Second}).Do(req)
 	if err != nil {
 		log.Printf("chat reply unavailable for connection %s: %v", id, err)
 		return

@@ -1642,7 +1642,7 @@ class WhatsAppAPI:
             return False
         content, content_type = optimize_whatsapp_image(content, content_type)
         if connection_id:
-            client = httpx.AsyncClient(timeout=HTTP_TIMEOUT)
+            client = httpx.AsyncClient(timeout=35)
             try:
                 response = await client.post(
                     f"{os.environ.get('LINKED_SERVICE_URL', 'https://linked.serendibai.lk').rstrip('/')}/send-image",
