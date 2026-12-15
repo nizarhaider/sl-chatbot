@@ -1236,7 +1236,7 @@ def create_bridge_app():
                         contents=contents,
                         config=genai.types.GenerateContentConfig(
                             system_instruction='\n\n'.join(part for part in instructions if part),
-                            max_output_tokens=1024,
+                            max_output_tokens=2048,
                             response_mime_type='application/json',
                             response_json_schema={'type': 'object', 'properties': {'order_confirmation': {'type': 'boolean'}, 'order_fulfillment': {'type': 'string', 'enum': ['pickup', 'delivery', 'unknown']}, 'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'product_photo_all_views': {'type': 'boolean'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'product_photo_all_views', 'knowledge_image', 'chart_requested', 'order_confirmation', 'order_fulfillment']},
                             thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
@@ -1251,7 +1251,8 @@ def create_bridge_app():
                 exact_photo = next((p['name'] for p in products if p.get('name', '').casefold() == product_photo.casefold() and p.get('image_available')), '')
                 product_photo = exact_photo if not has_image else ''
             except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as error:
-                logger.warning('WhatsApp text response failed after %.0f ms: %s', (time.perf_counter() - model_started) * 1000, type(error).__name__)
+                finish = result.candidates[0].finish_reason if result and result.candidates else None
+                logger.warning('WhatsApp text response failed after %.0f ms: %s (finish: %s)', (time.perf_counter() - model_started) * 1000, type(error).__name__, finish)
                 reply = variant_stock_fallback(text, selected, history) or 'Sorry, I could not check that just now. Please send your question again.'
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': reply, 'transcription': transcription}
