@@ -1522,8 +1522,8 @@ class DatabaseTools:
                 row["id"] = str(row["id"])
                 db.execute(
                     """insert into portal_ticket_notification_deliveries(ticket_id,channel,destination)
-                       select %s,'email',unnest(emails) from portal_notification_settings where customer_id=%s and ticket_enabled
-                       union all select %s,'whatsapp',unnest(whatsapp_numbers) from portal_notification_settings where customer_id=%s and ticket_enabled
+                       select %s::uuid,'email',unnest(emails) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
+                       union all select %s::uuid,'whatsapp',unnest(whatsapp_numbers) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
                        on conflict do nothing""",
                     (row["id"], customer_id, row["id"], customer_id),
                 )
