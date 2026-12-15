@@ -1412,11 +1412,19 @@ class DatabaseTools:
                     (customer_id, phone_digits),
                 ).fetchall()
                 if reference:
+                    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "dress", "skirt", "top", "shirt", "blazer", "size", "uk"}
+                    reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
+
+                    def matches_item(item):
+                        item_text = " ".join(str(item.get(field, "")) for field in ("name", "details", "size", "color", "colour")).casefold()
+                        item_terms = set(re.findall(r"[a-z0-9]+", item_text))
+                        return reference.casefold() in item_text or bool(reference_terms and reference_terms.issubset(item_terms))
+
                     matches = [
                         row for row in rows
                         if str(row["id"]) == reference
                         or row["call_id"] == reference
-                        or any(str(item.get("name", "")).casefold() == reference.casefold() for item in row["items"] or [])
+                        or any(matches_item(item) for item in row["items"] or [])
                     ]
                     if not matches:
                         return {"ok": False, "code": "order_not_found"}
