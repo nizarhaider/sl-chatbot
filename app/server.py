@@ -1270,7 +1270,7 @@ def create_bridge_app():
                 can_create_ticket = 'create_ticket' in (link.get('tools') or []) and 'create_ticket' in (link.get('portal_tools') or [])
                 if ticket_data.get('create') and can_create_ticket and not has_image:
                     ticket_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
-                    ticket_result = await tools.execute('create_ticket', {'customer_name': ticket_data.get('customer_name') or 'WhatsApp customer', 'subject': ticket_data.get('subject', ''), 'description': ticket_data.get('description', '')}, ticket_context)
+                    ticket_result = await tools.create_text_ticket({'customer_name': ticket_data.get('customer_name') or 'WhatsApp customer', 'subject': ticket_data.get('subject', ''), 'description': ticket_data.get('description', '')}, ticket_context)
                     if ticket_result.get('ok'):
                         try:
                             async with httpx.AsyncClient(timeout=30) as client:

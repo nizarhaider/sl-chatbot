@@ -1276,6 +1276,9 @@ class DatabaseTools:
             sent = False
         return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
 
+    async def create_text_ticket(self, arguments, context):
+        return await asyncio.to_thread(self._execute, "create_ticket", arguments, context, {})
+
     def _execute(self, name, arguments, context, config):
         agent_id, customer_id = (
             (context.agent_id, context.customer_id) if context.agent_id else agent_ids()
