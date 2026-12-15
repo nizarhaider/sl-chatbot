@@ -317,13 +317,8 @@ def order_error_reply(code, sample):
     return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
 
 
-def confirmed_summary_order(history, text, products, methods, caller_phone):
-    answer = re.sub(r"[^\w\s]", "", text.casefold()).strip()
-    if not re.fullmatch(r"(?:ow+|hari|yes(?: please| confirm| place (?:it|the order))?|yep|yeah|ok(?:ay)?|confirm|go ahead|please proceed|ඔව්|ஆம்)", answer) or re.search(r"\b(no|not|wait|later|cancel|dont)\b", answer):
-        return None
+def confirmed_summary_order(history, products, methods, caller_phone):
     previous = history[-1]["text"] if history and history[-1]["role"] == "model" else ""
-    if not re.search(r"\b(confirm|place|proceed)\b|කරලා|කරන්නද|තහවුරු|உறுதிப்படுத்த", previous, re.IGNORECASE):
-        return None
 
     def field(label):
         match = re.search(rf"^\s*[-•]?\s*{label}\s*:\s*(.+?)\s*$", previous, re.IGNORECASE | re.MULTILINE)
@@ -365,20 +360,6 @@ def confirmed_summary_order(history, text, products, methods, caller_phone):
         "delivery_address": address,
         "items": [{"name": product["name"], "quantity": quantity, "details": details}],
     }
-
-
-def caller_number_confirmed(history, caller_phone):
-    caller_phone = valid_order_phone(caller_phone)
-    if not caller_phone:
-        return False
-    for index in range(len(history) - 2, -1, -1):
-        message = history[index]
-        if message["role"] != "model" or not re.search(r"(?:use|contact you on|use your)\s+(?:your\s+)?WhatsApp number", message["text"], re.IGNORECASE):
-            continue
-        next_reply = history[index + 1]
-        answer = re.sub(r"[^\w\s]", "", next_reply["text"].casefold()).strip()
-        return next_reply["role"] == "user" and bool(re.fullmatch(r"(?:yes|yep|yeah|ok(?:ay)?|sure|correct)(?:\s+(?:it(?:s| is)?\s+)?confirm(?:ed)?)?|ඔව්|ஆம்", answer))
-    return False
 
 
 async def query(sql, params=()):
@@ -1227,8 +1208,7 @@ def create_bridge_app():
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
             instructions.append(f"For an order, first answer the product question and ask whether the customer wants to place an order. Do not ask about sizes, delivery, pickup, address, or payment until they say yes. Then collect their name (first name or nickname is enough) and confirm the WhatsApp number {caller_phone} with them, or ask for and read back another valid number. Verify the active product and requested size or colour against current variant stock. Ask whether they want delivery or pickup in Kiribathgoda; for delivery collect the full address. Offer the configured payment methods and require their choice. For Isavra pickup, record Kiribathgoda. The exact street address or landmark is not in saved information; never invent one. If asked, explain only Kiribathgoda is listed. Collect the name, confirmed number, exact item, fulfillment location and payment before asking for confirmation. Summarize each as Name, Contact Number, Item, Fulfillment, Delivery Address if applicable, and Payment Method, then ask once to place it. If any required detail is missing, ask for it and do not save the order. Only save after clear confirmation. Never claim success before saving.")
-            if caller_number_confirmed([*history, {'role': 'user', 'text': text}], caller_phone):
-                instructions.append(f"The customer has already confirmed that their WhatsApp number {caller_phone} should be used for this order. Treat it as confirmed; do not ask for number confirmation again.")
+            instructions.append('Keep any phone number the customer has supplied or confirmed throughout the current order unless they change it. Set order_confirmation to true only when the latest customer message clearly confirms the immediately preceding complete order summary without changing any details. Interpret the message in context in any language; confirmation of a phone number alone, an ambiguous answer, a refusal, or a requested change is not confirmation to place the order.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if guidance:
             instructions.append(f'WhatsApp message guidance:\n{guidance}')
@@ -1258,7 +1238,7 @@ def create_bridge_app():
                             system_instruction='\n\n'.join(part for part in instructions if part),
                             max_output_tokens=1024,
                             response_mime_type='application/json',
-                            response_json_schema={'type': 'object', 'properties': {'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'product_photo_all_views': {'type': 'boolean'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'product_photo_all_views', 'knowledge_image', 'chart_requested']},
+                            response_json_schema={'type': 'object', 'properties': {'order_confirmation': {'type': 'boolean'}, 'reply': {'type': 'string'}, 'product_photo': {'type': 'string'}, 'product_photo_all_views': {'type': 'boolean'}, 'knowledge_image': {'type': 'string'}, 'chart_requested': {'type': 'boolean'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'product_photo', 'product_photo_all_views', 'knowledge_image', 'chart_requested', 'order_confirmation']},
                             thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                         ),
                     )
@@ -1275,10 +1255,10 @@ def create_bridge_app():
                 reply = variant_stock_fallback(text, selected, history) or 'Sorry, I could not check that just now. Please send your question again.'
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': reply, 'transcription': transcription}
-            order = None if chart_requested or product_photo else response.get('order')
+            order = None if chart_requested or product_photo or response.get('order_confirmation') is not True else response.get('order')
             manual_handover = False
-            if can_order and not chart_requested and not product_photo:
-                order = confirmed_summary_order(history, text, products, link.get('payment_methods') or [], caller_phone) or order
+            if can_order and not chart_requested and not product_photo and response.get('order_confirmation') is True:
+                order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone) or order
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
                 localize_reply = True
                 previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
