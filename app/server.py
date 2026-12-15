@@ -1346,7 +1346,6 @@ def create_bridge_app():
                 knowledge_image = ''
             chart_context = text if products_mentioned(text, products) else text + ' ' + next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
             chart_unavailable = isavra and chart_requested and bool(re.search(r'\bblazer\b', chart_context, re.IGNORECASE))
-            logger.info('WhatsApp chart context matched current product=%s; unavailable=%s', bool(products_mentioned(text, products)), chart_unavailable)
             if isavra and knowledge_image and 'size chart' in knowledge_image.casefold() and re.search(r'\bblazer\b', chart_context, re.IGNORECASE):
                 knowledge_image = ''
             if isavra and chart_requested and not chart_unavailable:
