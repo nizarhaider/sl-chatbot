@@ -1412,7 +1412,7 @@ class DatabaseTools:
                     (customer_id, phone_digits),
                 ).fetchall()
                 if reference:
-                    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "dress", "skirt", "top", "shirt", "blazer", "size", "uk"}
+                    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
                     reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
 
                     def matches_item(item):
