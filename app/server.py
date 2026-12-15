@@ -1344,7 +1344,7 @@ def create_bridge_app():
                     references['knowledge'].extend(doc for doc in chart_data[1]['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image'))
             if knowledge_image and not chart_requested:
                 knowledge_image = ''
-            chart_context = text + ' ' + next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
+            chart_context = text if products_mentioned(text, products) else text + ' ' + next((item['text'] for item in reversed(history) if item['role'] == 'model'), '')
             chart_unavailable = isavra and chart_requested and bool(re.search(r'\bblazer\b', chart_context, re.IGNORECASE))
             if isavra and knowledge_image and 'size chart' in knowledge_image.casefold() and re.search(r'\bblazer\b', chart_context, re.IGNORECASE):
                 knowledge_image = ''
