@@ -1615,9 +1615,9 @@ class DatabaseTools:
                 db.execute(
                     """insert into portal_ticket_notification_deliveries(ticket_id,channel,destination)
                        select %s::uuid,'email',unnest(emails) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
-                       union all select %s::uuid,'whatsapp',unnest(whatsapp_numbers) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
+                       union all select %s::uuid,'whatsapp',r.destination from portal_notification_settings s cross join lateral unnest(s.whatsapp_numbers) r(destination) where s.customer_id=%s::uuid and s.ticket_enabled and regexp_replace(r.destination,'[^0-9]','','g')<>regexp_replace(%s,'[^0-9]','','g')
                        on conflict do nothing""",
-                    (row["id"], customer_id, row["id"], customer_id),
+                    (row["id"], customer_id, row["id"], customer_id, context.caller_phone),
                 )
                 db.execute(
                     "insert into portal_events(customer_id,agent_id,action,detail) values(%s,%s,'ticket.created',%s)",
