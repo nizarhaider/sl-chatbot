@@ -921,16 +921,14 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		}
 	}
 	started := time.Now()
-	if m.manualChat(ctx, id, client, event.Info.Chat) {
-		return
-	}
+	manual := m.manualChat(ctx, id, client, event.Info.Chat)
 	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil), "audio_attached": strconv.FormatBool(audio != nil), "sender_phone": phone}
-	if image != nil && image.GetFileLength() <= 5_000_000 {
+	if !manual && image != nil && image.GetFileLength() <= 5_000_000 {
 		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
 			payloadData["image"] = base64.StdEncoding.EncodeToString(data)
 		}
 	}
-	if audio != nil && audio.GetFileLength() <= 10_000_000 {
+	if !manual && audio != nil && audio.GetFileLength() <= 10_000_000 {
 		if data, err := client.Download(ctx, audio); err == nil && len(data) <= 10_000_000 {
 			payloadData["audio"] = base64.StdEncoding.EncodeToString(data)
 			payloadData["audio_type"] = audio.GetMimetype()
@@ -942,7 +940,11 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	}
 	requestCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, "http://127.0.0.1:8098/message", bytes.NewReader(payload))
+	endpoint := "http://127.0.0.1:8098/message"
+	if manual {
+		endpoint = "http://127.0.0.1:8098/manual-message"
+	}
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return
 	}
@@ -961,6 +963,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		Reply          string `json:"reply"`
 		Transcription  string `json:"transcription"`
 		ManualHandover bool   `json:"manual_handover"`
+		ManualReply    bool   `json:"manual_reply"`
 	}
 	if response.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(response.Body, 16384)).Decode(&result) != nil {
 		log.Printf("chat reply failed for connection %s: status=%d", id, response.StatusCode)
@@ -972,7 +975,7 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		}
 	}
 	if reply := strings.TrimSpace(result.Reply); reply != "" {
-		if !result.ManualHandover && m.manualChat(ctx, id, client, event.Info.Chat) {
+		if !result.ManualHandover && !result.ManualReply && m.manualChat(ctx, id, client, event.Info.Chat) {
 			return
 		}
 		sent, sendErr := client.SendMessage(requestCtx, event.Info.Chat.ToNonAD(), &waE2E.Message{Conversation: proto.String(reply)})
