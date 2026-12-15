@@ -342,8 +342,11 @@ def confirmed_summary_order(history, text, products, methods, caller_phone):
         return None
     product = matches[0]
     details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
-    delivery_method = field("Fulfillment").casefold()
+    fulfillment = field("Fulfillment")
+    delivery_method = "pickup" if re.search(r"\bpick\s*up\b", fulfillment, re.IGNORECASE) else fulfillment.casefold()
     address = field("Delivery Address")
+    if delivery_method == "pickup" and not address:
+        address = re.sub(r"\b(?:pick\s*up|at|from)\b", "", fulfillment, flags=re.IGNORECASE).strip(" ,:-")
     payment = field("Payment Method")
     configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
     name = field("Name")
