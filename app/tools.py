@@ -383,17 +383,29 @@ async def public_get(url, limit=2000000):
             except ValueError as error:
                 if str(error) == "Website address is not public":
                     raise
-            async with client.get(url, allow_redirects=False) as response:
-                if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
-                    url = urljoin(url, response.headers["Location"])
-                    continue
-                response.raise_for_status()
-                body = bytearray()
-                async for chunk in response.content.iter_chunked(65536):
-                    body.extend(chunk)
-                    if len(body) > limit:
-                        raise ValueError("Website content is too large")
-                return bytes(body), response.headers.get("Content-Type", ""), str(response.url)
+            for attempt in range(3):
+                try:
+                    async with client.get(url, allow_redirects=False) as response:
+                        if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
+                            url = urljoin(url, response.headers["Location"])
+                            break
+                        if response.status in (429, 500, 502, 503, 504) and attempt < 2:
+                            await asyncio.sleep(0.5 * (2**attempt))
+                            continue
+                        response.raise_for_status()
+                        body = bytearray()
+                        async for chunk in response.content.iter_chunked(65536):
+                            body.extend(chunk)
+                            if len(body) > limit:
+                                raise ValueError("Website content is too large")
+                        return bytes(body), response.headers.get("Content-Type", ""), str(response.url)
+                except (aiohttp.ClientError, TimeoutError):
+                    if attempt == 2:
+                        raise
+                    await asyncio.sleep(0.5 * (2**attempt))
+            else:
+                raise RuntimeError("Website request failed")
+            continue
     raise ValueError("Too many redirects")
 
 
