@@ -87,9 +87,15 @@ async def image_embedding(client, data):
     return [value / norm for value in values]
 
 
-async def select_gallery_views(images):
+async def select_gallery_views(images, view=None):
     client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options={"timeout": 20000, "retry_options": {"attempts": 1}})
-    contents = ["Inspect every photo visually. Select the clearest front-facing photo and a true rear-facing photo that shows the garment's back construction when one exists; a side angle is not a substitute for a back view. Add one other distinct angle only if useful. Prefer garment views over close-ups or another color in the same pose. Return the selected 1-based photo numbers as JSON, with at least two photos."]
+    prompt = (
+        f"Inspect every photo visually and select one image that clearly shows the garment from the {view}. "
+        "Return an empty photo_numbers array if no image clearly shows that view."
+        if view in ("front", "back")
+        else "Inspect every photo visually. Select the clearest front-facing photo and a true rear-facing photo that shows the garment's back construction when one exists; a side angle is not a substitute for a back view. Add one other distinct angle only if useful. Prefer garment views over close-ups or another color in the same pose. Return the selected 1-based photo numbers as JSON, with at least two photos."
+    )
+    contents = [prompt]
     for index, (_, image, image_type) in enumerate(images, 1):
         contents.extend((f"Photo {index}", genai.types.Part.from_bytes(data=image, mime_type=image_type)))
     try:
@@ -104,10 +110,12 @@ async def select_gallery_views(images):
         )
         numbers = json.loads(result.text or "{}").get("photo_numbers", [])
         indices = list(dict.fromkeys(number - 1 for number in numbers if isinstance(number, int) and 1 <= number <= len(images)))
+        if view in ("front", "back"):
+            return indices[:1]
         return indices[:3] if len(indices) > 1 else list(range(min(len(images), 8)))
     except (genai.errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
         logger.exception("Could not select product gallery views")
-        return list(range(min(len(images), 8)))
+        return [] if view in ("front", "back") else list(range(min(len(images), 8)))
     finally:
         await client.aio.aclose()
 
@@ -339,7 +347,7 @@ VOICE_TOOLS = [
     FunctionSchema(
         "send_product_image",
         "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
-        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send up to three gallery photos of this same product when front and back views were requested."}},
+        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send selected gallery photos when multiple views were requested."}, "view": {"type": "string", "enum": ["any", "front", "back"], "description": "Send a specific requested garment view when one was requested."}},
         ["product_name"],
     ),
     FunctionSchema(
@@ -1249,6 +1257,27 @@ class DatabaseTools:
             if content_type not in ("image/jpeg", "image/png"):
                 raise ValueError("Unsupported product image")
             caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product.get("variant_price_summary", ""))
+            view = arguments.get("view", "any")
+            if view in ("front", "back"):
+                urls = product.get("website_images")
+                urls = list(dict.fromkeys(url for url in (urls if isinstance(urls, list) else []) if url))[:8]
+                gallery = []
+                for url in urls:
+                    try:
+                        data, image_type, _ = await public_get(url, 5000000)
+                        image_type = image_type.split(";")[0].lower()
+                        if image_type in ("image/jpeg", "image/png"):
+                            gallery.append((url, data, image_type))
+                    except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+                        continue
+                if not gallery and product["image"]:
+                    gallery.append(("", content, content_type))
+                selected = await select_gallery_views(gallery, view) if gallery else []
+                if not selected:
+                    return {"ok": False, "code": "view_unavailable"}
+                _, content, content_type = gallery[selected[0]]
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
             if not arguments.get("all_views"):
                 sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
                 return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
