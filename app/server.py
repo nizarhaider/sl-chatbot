@@ -1361,6 +1361,11 @@ def create_bridge_app():
                 listed_photos = [name for name in listed_names if name in photo_products]
                 if len(listed_photos) > 1:
                     photo_options = listed_photos[:3]
+            if not has_image and chart_requested and media_request != 'both':
+                photo_options = []
+                product_photo = ''
+                if not chart_unavailable:
+                    reply = ''
             if not reply and not knowledge_image and not product_photo:
                 reply = variant_stock_fallback(text, selected, history)
                 if not reply and chart_requested:
