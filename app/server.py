@@ -1245,13 +1245,12 @@ def create_bridge_app():
                     response = json.loads(result.text or '{}')
                 reply = str(response.get('reply', '')).strip()
                 media_request = response.get('media_request')
-                if not has_image and media_request == 'both':
-                    media_context = '\n'.join(f"{item['role']}: {item['text']}" for item in model_history[-8:]) + f'\ncustomer: {text[:4000]}'
+                if not has_image and media_request != 'none':
                     intent = await request.app.state.chat_client.aio.models.generate_content(
                         model=model,
-                        contents=media_context,
+                        contents=text[:4000],
                         config=genai.types.GenerateContentConfig(
-                            system_instruction='Classify only the media the customer is requesting now, using conversation context to resolve references and identify completed requests. Prior media requests already fulfilled by the assistant are not requests now. Choose both only if the latest customer turn explicitly requests both product photos and a size chart. Return one media_request value.',
+                            system_instruction='Classify only what media the latest customer message requests. Do not carry over media requests from previous messages. Choose both only if this message requests both product photos and a size chart. Return one media_request value.',
                             response_mime_type='application/json',
                             response_json_schema={'type': 'object', 'properties': {'media_request': {'type': 'string', 'enum': ['none', 'product_photos', 'size_chart', 'both']}}, 'required': ['media_request']},
                             thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
