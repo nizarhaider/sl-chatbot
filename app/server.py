@@ -58,6 +58,64 @@ from app.tools import (
 
 logger = logging.getLogger(__name__)
 chat_locks = {}
+PHOTO_MATCH_MIN_SCORE = 0.86
+PHOTO_MATCH_MIN_MARGIN = 0.04
+
+
+def rank_photo_matches(scores):
+    ranked = sorted(scores, key=scores.get, reverse=True)
+    if not ranked:
+        return [], []
+    best, *others = ranked
+    confident = scores[best] >= PHOTO_MATCH_MIN_SCORE and (
+        not others or scores[best] - scores[others[0]] >= PHOTO_MATCH_MIN_MARGIN
+    )
+    return ([best], others[:3]) if confident else ([], ranked[:3])
+
+
+def is_size_chart_request(text):
+    return bool(re.search(r'\b(?:size|sizing|measurement|measurements|body measurement)?\s*(?:chart|guide)\b', text, re.IGNORECASE))
+
+
+def photo_type_compatible(garment_type, image):
+    conflicts = {
+        'jumpsuit': r'\b(?:dress|skirt|trousers?|pants|shorts|blazer|shirt|top)\b',
+        'dress': r'\b(?:jumpsuit|trousers?|pants|shorts)\b',
+        'skirt': r'\b(?:jumpsuit|dress|trousers?|pants|shorts)\b',
+        'shorts': r'\b(?:jumpsuit|dress|skirt|trousers?|pants)\b',
+        'pants': r'\b(?:jumpsuit|dress|skirt|shorts)\b',
+        'top': r'\b(?:jumpsuit|dress|skirt|trousers?|pants|shorts)\b',
+    }
+    description = ' '.join((image.get('name', ''), image.get('category', ''), image.get('description', '')))
+    return not re.search(conflicts.get(garment_type, r'(?!)'), description, re.IGNORECASE)
+
+
+async def send_isavra_size_chart(client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text):
+    chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
+    if not chart:
+        data = await tools.text_reply_data(connection_id, 'Isavra size chart')
+        if data:
+            chart = next((doc for doc in data[1]['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
+    sent = False
+    if chart and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
+        try:
+            async with httpx.AsyncClient(timeout=5) as http_client:
+                response = await http_client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
+                response.raise_for_status()
+                if response.json().get('manual', True):
+                    return {'reply': '', 'manual_handover': True}
+            sent = await whatsapp_api.send_image_message(recipient, '', base64.b64decode(chart['image']), chart.get('image_type') or 'image/jpeg', connection_id)
+        except (httpx.HTTPError, ValueError, binascii.Error):
+            logger.exception('Size chart delivery failed')
+    await tools.record_message(
+        link['customer_id'], link['agent_id'], connection_id, peer,
+        '[Size chart image sent]' if sent else '[Size chart image failed]',
+        'sent' if sent else 'failed', 'chart-reply:' + message_id, message_id, source='linked_device',
+    )
+    if sent:
+        return {'reply': ''}
+    reply = await localize_chat_reply(client, 'Sorry, I could not send the size chart just now. Please try again.', history, text)
+    return {'reply': reply}
 
 
 async def describe_chat_image(client, part, text):
@@ -79,7 +137,7 @@ async def describe_chat_image(client, part, text):
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
-async def match_chat_image(client, photo_data, images):
+async def match_chat_image(client, photo_data, images, garment_type='other'):
     try:
         with Image.open(BytesIO(photo_data)) as image:
             image = ImageOps.exif_transpose(image).convert('RGB')
@@ -104,7 +162,7 @@ async def match_chat_image(client, photo_data, images):
     candidates = []
     for image in images:
         vector = image.get('embedding')
-        if not vector or len(vector) != 768:
+        if not vector or len(vector) != 768 or not photo_type_compatible(garment_type, image):
             continue
         candidates.append({'name': image['name'], 'embedding': vector})
     if not candidates:
@@ -114,8 +172,8 @@ async def match_chat_image(client, photo_data, images):
     scores = {}
     for item in candidates:
         scores[item['name']] = max(scores.get(item['name'], -1), item['score'])
-    ranked = sorted(scores, key=scores.get, reverse=True)
-    return {'matches': ranked[:1], 'similar_matches': ranked[1:4]}
+    matches, similar = rank_photo_matches(scores)
+    return {'matches': matches, 'similar_matches': similar}
 
 
 async def save_chat_image_context(connection_id, message_id, assessment, text):
@@ -1108,12 +1166,15 @@ def create_bridge_app():
             return {'reply': '', 'transcription': transcription}
         link, references = data
         isavra = link.get('company_name', '').casefold().startswith('isavra')
+        if isavra and is_size_chart_request(text):
+            result = await send_isavra_size_chart(request.app.state.chat_client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text)
+            return {**result, 'transcription': transcription}
         if image_parts:
             image_assessment = await describe_chat_image(request.app.state.chat_client, image_parts[0], text)
             candidate_data = await tools.text_reply_data(connection_id, ' '.join((text[:300], image_assessment['description'], image_assessment['keywords']))[:1000], True)
             candidates = candidate_data[1]['products'] if candidate_data else references['products']
             images = await tools.product_images(link['customer_id'])
-            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_bytes, images))
+            image_assessment.update(await match_chat_image(request.app.state.chat_client, image_bytes, images, image_assessment['garment_type']))
             await save_chat_image_context(connection_id, message_id, image_assessment, text)
             product_names = [*image_assessment['matches'], *image_assessment['similar_matches']]
             refined_query = ' '.join(part for part in (text, image_assessment['description'], image_assessment['keywords'], *product_names) if part)
@@ -1168,7 +1229,7 @@ def create_bridge_app():
         if recent and recent.get('website_id') and recent not in selected:
             selected.append(recent)
         if has_image:
-            image_matches = set(image_product_names)
+            image_matches = set(image_assessment['matches'])
             selected = [p for p in products if p.get('website_id') and p['name'] in image_matches]
         elif not selected and len(products) == 1:
             selected = products
@@ -1189,7 +1250,7 @@ def create_bridge_app():
         instructions.append('When variant_price_summary is present, state which selected piece or option each price applies to. Never present the lowest parent or set price as the total price for all pieces. If component-level prices are unavailable, say the price depends on the selected piece and do not imply the lowest price covers the full set.')
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
-            instructions.append('A customer photo is a request to identify the item. If the exact item is in stock, say so briefly and offer only that item; its photo will be sent. Do not add alternatives. If there is no exact match, offer relevant in-stock similar items and send their photos. Present them naturally without saying there is no exact match. Never call a similar item an exact match. If there are no supported in-stock options, ask for the item name or a clearer photo.')
+            instructions.append('Only image matches listed under matches are verified exact matches. If matches is empty, do not identify the pictured item, claim stock for it, or treat a similar candidate as the same product. Say you cannot confirm the exact item and ask for its name or a clearer photo. Offer alternatives only when the customer asks for them.')
             if image_error:
                 instructions.append('The attached photo could not be viewed; ask the customer to describe it.')
             else:
@@ -1421,6 +1482,11 @@ def create_bridge_app():
                 product_photo = ''
                 if not chart_unavailable:
                     reply = ''
+            if has_image and not image_assessment['matches']:
+                photo_options = []
+                product_photo = ''
+                reply = 'I cannot confirm an exact catalogue match from this photo. Please share the item name or a clearer picture, and I will check it.'
+                localize_reply = True
             if not reply and not knowledge_image and not product_photo:
                 reply = variant_stock_fallback(text, selected, history)
                 if not reply and chart_requested:
