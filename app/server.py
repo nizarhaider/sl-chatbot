@@ -132,8 +132,11 @@ async def describe_chat_image(client, part, text):
         assessment = json.loads(result.text or '{}')
         components = assessment.get('components')
         components = [item[:160] for item in components if isinstance(item, str)][:5] if isinstance(components, list) else []
+        if not any(assessment.get(key) for key in ('description', 'keywords', 'product_label')):
+            logger.warning('WhatsApp image description returned no visual details')
         return {'garment_type': str(assessment.get('garment_type', 'other')).casefold(), 'construction': str(assessment.get('construction', 'unclear')).casefold(), 'components': components, 'primary_color': str(assessment.get('primary_color', '')).casefold()[:60], 'description': str(assessment.get('description', ''))[:500], 'keywords': str(assessment.get('keywords', ''))[:300], 'product_label': str(assessment.get('product_label', ''))[:160], 'matches': []}
-    except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
+    except (genai_errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, ValueError) as error:
+        logger.warning('WhatsApp image description failed: %s', type(error).__name__)
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
@@ -1187,13 +1190,13 @@ def create_bridge_app():
             image_assessment = {'description': '', 'keywords': '', 'matches': [], 'similar_matches': []}
         image_product_names = list(dict.fromkeys([*image_assessment['matches'], *image_assessment['similar_matches']]))
         if has_image and not image_error and not image_product_names:
-            reply = await localize_chat_reply(request.app.state.chat_client, 'I cannot identify this item from the photo. Could you share its name or product link?', history, text)
+            reply = await localize_chat_reply(request.app.state.chat_client, 'I cannot match this photo to a catalogue item. Could you share the product name, link, or a clearer photo so I can check its details and availability?', history, text)
             return {'reply': reply, 'transcription': transcription}
         chart_requested = False
         model_history = history
         recent_customer_context = ' '.join(item['text'] for item in history[-6:] if item['role'] == 'user')
         search_context = '\n'.join(item['text'] for item in history[-6:]) + '\n' + text + '\n' + image_assessment['description'] + ' ' + image_assessment['keywords'] + ' ' + ' '.join(image_product_names)
-        stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text + ' ' + recent_customer_context, re.IGNORECASE))
+        stock_request = bool(re.search(r'\b(stock|available(?:\s*da)?|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text + ' ' + recent_customer_context, re.IGNORECASE))
         price_request = bool(re.search(r'\b(price|cost|how much|sale|regular price|keeyada|ganan)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
         product_request = has_image or stock_request or bool(re.search(r'\b(product|item|dress|clothes|clothing|wear|outfit|shirt|blouse|skirt|trouser|pants|jeans|jacket|coat|blazer|saree|fabric|price|cost|how much|sale|regular price|colour|color|order)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
         live_stock_names = set()
@@ -1228,6 +1231,10 @@ def create_bridge_app():
         selected = [p for p in products if p.get('website_id') and p['name'] in mentioned_products]
         if recent and recent.get('website_id') and recent not in selected:
             selected.append(recent)
+        if not has_image and recent is None and not mentioned_products and re.search(r'\b(this|that|it|these|those)\b', text, re.IGNORECASE):
+            reply = 'Which item would you like more information about? Please send its photo, name, or product link.'
+            reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
+            return {'reply': reply, 'transcription': transcription}
         if has_image:
             image_matches = set(image_assessment['matches'])
             selected = [p for p in products if p.get('website_id') and p['name'] in image_matches]
