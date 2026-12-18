@@ -87,39 +87,6 @@ async def image_embedding(client, data):
     return [value / norm for value in values]
 
 
-async def select_gallery_views(images, view=None):
-    client = genai.Client(api_key=os.environ["GEMINI_API_KEY"], http_options={"timeout": 20000, "retry_options": {"attempts": 1}})
-    prompt = (
-        f"Inspect every photo visually and select one image that clearly shows the garment from the {view}. "
-        "Return an empty photo_numbers array if no image clearly shows that view."
-        if view in ("front", "back")
-        else "Inspect every photo visually. Select the clearest front-facing photo and a true rear-facing photo that shows the garment's back construction when one exists; a side angle is not a substitute for a back view. Add one other distinct angle only if useful. Prefer garment views over close-ups or another color in the same pose. Return the selected 1-based photo numbers as JSON, with at least two photos."
-    )
-    contents = [prompt]
-    for index, (_, image, image_type) in enumerate(images, 1):
-        contents.extend((f"Photo {index}", genai.types.Part.from_bytes(data=image, mime_type=image_type)))
-    try:
-        result = await client.aio.models.generate_content(
-            model=os.environ.get("IMAGE_CHAT_MODEL", "gemini-3.1-flash-lite"),
-            contents=contents,
-            config=genai.types.GenerateContentConfig(
-                max_output_tokens=100,
-                response_mime_type="application/json",
-                response_json_schema={"type": "object", "properties": {"photo_numbers": {"type": "array", "items": {"type": "integer"}}}, "required": ["photo_numbers"]},
-            ),
-        )
-        numbers = json.loads(result.text or "{}").get("photo_numbers", [])
-        indices = list(dict.fromkeys(number - 1 for number in numbers if isinstance(number, int) and 1 <= number <= len(images)))
-        if view in ("front", "back"):
-            return indices[:1]
-        return indices[:3] if len(indices) > 1 else list(range(min(len(images), 8)))
-    except (genai.errors.APIError, KeyError, OSError, RuntimeError, TimeoutError, TypeError, ValueError):
-        logger.exception("Could not select product gallery views")
-        return [] if view in ("front", "back") else list(range(min(len(images), 8)))
-    finally:
-        await client.aio.aclose()
-
-
 def close_pool():
     global _pool
     if _pool:
@@ -347,7 +314,7 @@ VOICE_TOOLS = [
     FunctionSchema(
         "send_product_image",
         "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
-        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send selected gallery photos when multiple views were requested."}, "view": {"type": "string", "enum": ["any", "front", "back"], "description": "Send a specific requested garment view when one was requested."}},
+        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send up to four stored photos of this product."}, "view": {"type": "string", "enum": ["any", "front", "back"], "description": "Send a verified product view when one was requested."}, "color": {"type": "string", "description": "Filter to a color verified in the product photo metadata."}},
         ["product_name"],
     ),
     FunctionSchema(
@@ -520,6 +487,86 @@ def website_product(product, url):
 
 
 class DatabaseTools:
+    async def search_product_images(self, customer_id, query_embedding, photo_data):
+        digests = []
+        if photo_data:
+            digests.append(hashlib.sha256(photo_data).hexdigest())
+            with Image.open(BytesIO(photo_data)) as image:
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                image.thumbnail((768, 768))
+                normalized = BytesIO()
+                image.save(normalized, format="JPEG", quality=85)
+            digests.append(hashlib.sha256(normalized.getvalue()).hexdigest())
+        digests = list(dict.fromkeys(digests))
+        def load():
+            with connection() as db:
+                if query_embedding is None:
+                    rows = db.execute("""with exact as (
+                        select p.id::text as product_id,p.name,p.category,left(p.description,1000) as description,i.url,
+                            1.0::float as score,true as exact_image,i.metadata,i.embedding_vector
+                        from portal_product_images i join portal_products p on p.id=i.product_id
+                        where p.customer_id=%s and p.status='active' and i.image_hash=any(%s)),
+                        seed as (select embedding_vector from exact where embedding_vector is not null limit 1),
+                        neighbors as (
+                            select distinct on (p.id) p.id::text as product_id,p.name,p.category,left(p.description,1000) as description,i.url,
+                                1-(i.embedding_vector <=> seed.embedding_vector) as score,false as exact_image,i.metadata
+                            from portal_product_images i join portal_products p on p.id=i.product_id cross join seed
+                            where p.customer_id=%s and p.status='active' and i.embedding_vector is not null
+                                and p.id::text not in (select product_id from exact)
+                            order by p.id,i.embedding_vector <=> seed.embedding_vector)
+                        select product_id,name,category,description,url,score,exact_image,metadata from exact
+                        union all select product_id,name,category,description,url,score,exact_image,metadata from neighbors
+                        order by exact_image desc,score desc limit 20""",
+                        (customer_id, digests, customer_id)).fetchall()
+                else:
+                    rows = db.execute("""with ranked as (
+                        select p.id::text as product_id,p.name,p.category,left(p.description,1000) as description,i.url,
+                            1-(i.embedding_vector <=> %s::vector) as score,(i.image_hash=any(%s)) as exact_image,i.metadata,
+                            row_number() over (partition by p.id order by i.embedding_vector <=> %s::vector) as image_rank
+                        from portal_product_images i join portal_products p on p.id=i.product_id
+                        where p.customer_id=%s and p.status='active' and i.embedding_vector is not null)
+                        select product_id,name,category,description,url,score,exact_image,metadata from ranked
+                        where image_rank=1 order by score desc limit 12""",
+                        (str(query_embedding), digests, str(query_embedding), customer_id)).fetchall()
+                return rows
+        return await asyncio.to_thread(load)
+
+    async def photo_products(self, customer_id, product_ids):
+        if not product_ids:
+            return []
+        def load():
+            with connection() as db:
+                rows = db.execute("""select id::text as id,name,sku,category,unit,description,price,regular_price,currency,stock,status,
+                    (image is not null or website_image_url<>'') as image_available,website_image_url,website_images,website_id,website_in_stock,
+                    website_variant_stock as variant_stock,(website_stock_checked_at > now()-interval '5 minutes') as stock_fresh
+                    from portal_products where customer_id=%s and status='active' and id=any(%s::uuid[])""",
+                    (customer_id, product_ids)).fetchall()
+                for row in rows:
+                    row["variant_price_summary"] = self.product_price_summary(row)
+                return rows
+        return await asyncio.to_thread(load)
+
+    async def related_product_images(self, customer_id, product_id, limit=8):
+        def load():
+            with connection() as db:
+                return db.execute("""with seed as (
+                    select p.category,i.embedding_vector from portal_products p join portal_product_images i on i.product_id=p.id
+                    where p.id=%s and p.customer_id=%s and p.status='active' and i.embedding_vector is not null limit 1),
+                    ranked as (
+                    select distinct on (p.id) p.id::text as id,p.name,p.category,p.website_id,p.website_in_stock,
+                        p.website_variant_stock as variant_stock,
+                        coalesce(i.url,p.website_image_url,'') as image_url,
+                        (1-(i.embedding_vector <=> seed.embedding_vector)) as score,
+                        row_number() over (partition by p.id order by i.embedding_vector <=> seed.embedding_vector) as image_rank
+                    from seed join portal_products p on p.customer_id=%s and p.category=seed.category and p.id<>%s and p.status='active'
+                    left join portal_product_images i on i.product_id=p.id and i.embedding_vector is not null
+                    where p.image is not null or p.website_image_url<>'' or i.url is not null
+                    order by p.id,score desc)
+                    select id,name,category,website_id,website_in_stock,variant_stock,image_url,score from ranked
+                    where image_rank=1 order by score desc limit %s""",
+                    (product_id, customer_id, customer_id, product_id, max(1,min(int(limit),12)))).fetchall()
+        return await asyncio.to_thread(load)
+
     async def ensure_product_image_embeddings(self, customer_id):
         def load():
             with connection() as db:
@@ -549,7 +596,7 @@ class DatabaseTools:
             def save():
                 with connection() as db:
                     for product_id, url, vector in embeddings:
-                        db.execute("update portal_product_images set embedding=%s where product_id=%s and url=%s and embedding is null", (Jsonb(vector), product_id, url))
+                        db.execute("update portal_product_images set embedding=%s,embedding_vector=%s::vector where product_id=%s and url=%s and embedding is null", (Jsonb(vector), str(vector), product_id, url))
             await asyncio.to_thread(save)
         return len(embeddings)
 
@@ -673,6 +720,25 @@ class DatabaseTools:
                     urls.append(url)
             return urls
 
+        def image_metadata(images):
+            result = {}
+            for image in images:
+                if not isinstance(image, dict):
+                    continue
+                url = str(image.get("src") or "")
+                alt = str(image.get("alt") or image.get("altText") or "")[:300]
+                if not url or not alt:
+                    continue
+                tags = {"alt": alt}
+                view = re.search(r"\b(front\s+(?:view|viewed|photo|image|shot|angle)|front[- ]facing|viewed\s+from\s+the\s+front|back\s+(?:view|viewed|photo|image|shot|angle)|back[- ]facing|rear\s+(?:view|viewed|photo|image|shot|angle)|viewed\s+from\s+the\s+back)\b", alt, re.IGNORECASE)
+                color = re.search(r"\b(black|white|red|blue|green|pink|yellow|purple|brown|beige|cream|orange|grey|gray|maroon|navy)\b", alt, re.IGNORECASE)
+                if view:
+                    tags["view"] = "back" if re.search(r"back|rear", view.group(1), re.IGNORECASE) else "front"
+                if color:
+                    tags["color"] = color.group(1).lower()
+                result[url] = tags
+            return result
+
         if isinstance(woo, list) and woo:
             source, complete = "WooCommerce", True
             batch = woo
@@ -692,7 +758,7 @@ class DatabaseTools:
                     description = p.get("description") or ""
                     if options:
                         description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
-                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": description, "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "regular_price": regular_price, "currency": prices.get("currency_code") or "", "image": main_image, "images": image_urls, "available": p.get("is_in_stock"), "variations": p.get("variations")})
+                    products.append({"id": str(p["id"]), "name": p["name"], "sku": p.get("sku") or "", "description": description, "category": (p.get("categories") or [{}])[0].get("name", "Product"), "price": price, "regular_price": regular_price, "currency": prices.get("currency_code") or "", "image": main_image, "images": image_urls, "image_metadata": image_metadata(images), "available": p.get("is_in_stock"), "variations": p.get("variations")})
                 if len(batch) < 100:
                     break
                 batch = await read_json(woo_url + "?" + urlencode({"per_page": 100, "page": page + 1}))
@@ -722,7 +788,7 @@ class DatabaseTools:
                     description = p.get("body_html") or ""
                     if options:
                         description = "Website options (variant availability may differ): " + "; ".join(options) + "\n" + description
-                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": description, "category": p.get("product_type") or "Product", "price": price, "regular_price": regular_price, "currency": currency, "image": main_image, "images": image_urls, "available": any(availability) if availability else None})
+                    products.append({"id": "shopify:" + str(p["id"]), "name": p["title"], "sku": variants[0].get("sku", "") if len(variants) == 1 else "", "description": description, "category": p.get("product_type") or "Product", "price": price, "regular_price": regular_price, "currency": currency, "image": main_image, "images": image_urls, "image_metadata": image_metadata(images), "available": any(availability) if availability else None})
                 if len(batch) < 250:
                     break
                 result = await read_json(shop_url + "?" + urlencode({"limit": 250, "page": page + 1}))
@@ -874,9 +940,14 @@ class DatabaseTools:
                     db.execute("delete from portal_product_images where product_id=%s and not (url=any(%s))", (product_id, image_urls))
                     for url in image_urls:
                         if downloaded.get(url):
-                            db.execute("insert into portal_product_images(product_id,url,image) values(%s,%s,%s) on conflict(product_id,url) do nothing", (product_id, url, downloaded[url]))
+                            metadata = {"category": str(p.get("category") or "Product"), "product_name": html.unescape(str(p["name"]))[:200]}
+                            metadata.update(p.get("image_metadata", {}).get(url) or {})
+                            db.execute("insert into portal_product_images(product_id,url,image,image_hash,metadata) values(%s,%s,%s,%s,%s) on conflict(product_id,url) do update set metadata=(portal_product_images.metadata || excluded.metadata) || jsonb_strip_nulls(jsonb_build_object('view',portal_product_images.metadata->'view','color',portal_product_images.metadata->'color'))", (product_id, url, downloaded[url], hashlib.sha256(downloaded[url]).hexdigest(), Jsonb(metadata)))
                         elif url in existing:
-                            db.execute("insert into portal_product_images(product_id,url,image,embedding) select %s,url,image,embedding from portal_product_images where url=%s and product_id in (select id from portal_products where customer_id=%s) limit 1 on conflict do nothing", (product_id, url, customer_id))
+                            metadata = {"category": str(p.get("category") or "Product"), "product_name": html.unescape(str(p["name"]))[:200], **(p.get("image_metadata", {}).get(url) or {})}
+                            db.execute("insert into portal_product_images(product_id,url,image,embedding,embedding_vector,image_hash,metadata) select %s,url,image,embedding,embedding_vector,image_hash,metadata || %s from portal_product_images where url=%s and product_id in (select id from portal_products where customer_id=%s) limit 1 on conflict do nothing", (product_id, Jsonb(metadata), url, customer_id))
+                            if metadata:
+                                db.execute("update portal_product_images set metadata=%s || metadata where product_id=%s and url=%s", (Jsonb(metadata), product_id, url))
                 if complete:
                     db.execute("delete from portal_products where customer_id=%s and website_id is not null and not (website_id=any(%s))", (customer_id, ids))
                 db.execute("insert into portal_events(customer_id,action,detail) values(%s,'catalogue.website_refresh',%s)", (customer_id, f"{len(products)} products from {source}"))
@@ -964,7 +1035,7 @@ class DatabaseTools:
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
                          and created_at>now()-interval '2 days'
-                       order by created_at desc,id desc limit 15""",
+                       order by created_at desc,id desc limit 50""",
                     (connection_id, phone, exclude_message_id),
                 ).fetchall()
                 return [
@@ -1045,15 +1116,6 @@ class DatabaseTools:
             product["variant_price_summary"] = self.product_price_summary(product)
         return product
 
-    async def product_images(self, customer_id):
-        await self.ensure_product_image_embeddings(customer_id)
-        def load():
-            with connection() as db:
-                return db.execute("""select p.name,p.category,left(p.description,1000) as description,i.embedding
-                    from portal_product_images i join portal_products p on p.id=i.product_id
-                    where p.customer_id=%s and p.status='active'""", (customer_id,)).fetchall()
-        return await asyncio.to_thread(load)
-
     async def text_reply_data(self, connection_id, query, include_catalogue=False):
         def load():
             terms = search_terms(query)
@@ -1077,12 +1139,12 @@ class DatabaseTools:
                            order by rank desc limit 5
                          ) k),'[]'::jsonb) as knowledge,
                          coalesce((select jsonb_agg(to_jsonb(p)) from (
-                           select name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available,website_image_url,website_images
+                           select id::text as id,name,sku,left(description,1000) as description,category,unit,price,regular_price,currency,stock,status,website_id,website_in_stock,website_variant_stock as variant_stock,(website_stock_checked_at > now() - interval '5 minutes') as stock_fresh,(image is not null or website_image_url<>'') as image_available,website_image_url,website_images
                            from portal_products where customer_id=link.customer_id::uuid and status='active'
                            and (%s or to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku) @@ websearch_to_tsquery('simple',%s) or name ilike %s)
-                           order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit case when %s then 2000 else 15 end
+                           order by ts_rank(to_tsvector('simple',name || ' ' || description || ' ' || category || ' ' || sku),websearch_to_tsquery('simple',%s)) desc limit 15
                          ) p),'[]'::jsonb) as products from link""",
-                    (connection_id, terms, terms, like, size_query, size_chart_name, include_catalogue, terms, like, terms, include_catalogue),
+                    (connection_id, terms, terms, like, size_query, size_chart_name, include_catalogue, terms, like, terms),
                 ).fetchone()
                 if not link:
                     return None
@@ -1215,7 +1277,83 @@ class DatabaseTools:
             return {"ok": False, "error": "The service is temporarily unavailable."}
 
     async def send_product_image(self, arguments, context):
+        product_id = str(arguments.get("product_id") or "").strip()
+        image_url = str(arguments.get("image_url") or "").strip()
+        if not product_id and arguments.get("product_name"):
+            def resolve_product():
+                with connection() as db:
+                    row = db.execute("select id::text as id from portal_products where customer_id=%s and status='active' and lower(name)=lower(%s) limit 1",
+                        (context.customer_id, str(arguments["product_name"])[:200])).fetchone()
+                    return row["id"] if row else ""
+            product_id = await asyncio.to_thread(resolve_product)
+            if product_id:
+                arguments = {**arguments, "product_id": product_id}
+        if product_id:
+            excluded = [str(url) for url in arguments.get("exclude_urls", []) if url][:20]
+            requested_view = str(arguments.get("view") or "any")
+            def load_stored():
+                with connection() as db:
+                    product = db.execute("""select id,name,price,regular_price,currency,description,website_id,website_image_url,website_images,image,image_type,website_variant_stock as variant_stock
+                        from portal_products where id=%s and customer_id=%s and status='active'""", (product_id, context.customer_id)).fetchone()
+                    if not product:
+                        return None, []
+                    images = db.execute("""select url,image,metadata,'image/jpeg' as content_type from portal_product_images where product_id=%s
+                        and (%s or %s='' or url=%s) and not (url=any(%s)) order by url limit 20""",
+                        (product_id, bool(arguments.get("all_views")), image_url, image_url, excluded)).fetchall()
+                    return product, images
+            product, images = await asyncio.to_thread(load_stored)
+            if not product:
+                return {"ok": False, "error": "No photo is available for that exact product."}
+            if image_url and not images:
+                return {"ok": False, "error": "That product photo is unavailable."}
+            if requested_view in ("front", "back"):
+                images = [row for row in images if (row.get("metadata") or {}).get("view") == requested_view]
+                if not images:
+                    return {"ok": False, "code": "view_unavailable"}
+            color = str(arguments.get("color") or "").strip().casefold()
+            if color:
+                images = [row for row in images if str((row.get("metadata") or {}).get("color", "")).casefold() == color]
+                if not images:
+                    return {"ok": False, "code": "color_unavailable"}
+            if not images and excluded:
+                return {"ok": False, "code": "no_more_views"}
+            if not images and not image_url and requested_view == "any":
+                if product.get("image"):
+                    images = [{"url": "", "image": product["image"], "metadata": {}, "content_type": product.get("image_type") or "image/jpeg"}]
+                elif product.get("website_image_url"):
+                    try:
+                        data, kind, _ = await public_get(product["website_image_url"], 5000000)
+                        kind = kind.split(";")[0].lower()
+                        if kind in ("image/jpeg", "image/png"):
+                            images = [{"url": product["website_image_url"], "image": data, "metadata": {}, "content_type": kind}]
+                    except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
+                        pass
+            if requested_view in ("front", "back") and images and not images[0].get("metadata", {}).get("view"):
+                return {"ok": False, "code": "view_unavailable"}
+            seen_hashes = set()
+            unique = []
+            for row in images:
+                fingerprint = hashlib.sha256(bytes(row["image"])).digest()
+                if fingerprint not in seen_hashes:
+                    seen_hashes.add(fingerprint)
+                    unique.append(row)
+            images = unique[:4] if arguments.get("all_views") else unique[:1]
+            if not images:
+                return {"ok": False, "error": "No photo is available for that exact product."}
+            images.sort(key=lambda row: (row.get("metadata") or {}).get("view") != requested_view if requested_view in ("front", "back") else False)
+            product["variant_price_summary"] = self.product_price_summary(product)
+            product_url = ""
+            caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product["variant_price_summary"])
+            sent_urls = []
+            for index, row in enumerate(images):
+                ok = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", bytes(row["image"]), row.get("content_type", "image/jpeg"), context.connection_id)
+                if not ok:
+                    break
+                sent_urls.append(row["url"])
+            return {"ok": len(sent_urls) == len(images), "product_id": product_id if sent_urls else None, "product": product["name"] if sent_urls else None, "url": product_url if sent_urls else "", "image_urls": sent_urls}
         product_name = str(arguments.get("product_name", "")).strip()[:200]
+        if arguments.get("view") in ("front", "back"):
+            return {"ok": False, "code": "view_unavailable"}
         def load():
             with connection() as db:
                 return db.execute(
@@ -1284,7 +1422,7 @@ class DatabaseTools:
                         continue
                 if not gallery and product["image"]:
                     gallery.append(("", content, content_type))
-                selected = await select_gallery_views(gallery, view) if gallery else []
+                selected = [0] if gallery else []
                 if not selected:
                     return {"ok": False, "code": "view_unavailable"}
                 _, content, content_type = gallery[selected[0]]
@@ -1311,8 +1449,7 @@ class DatabaseTools:
                         gallery.append((url, data, image_type))
                 except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                     continue
-            if len(gallery) > 1:
-                gallery = [gallery[index] for index in await select_gallery_views(gallery)]
+            gallery = gallery[:4]
             expected_count = len(gallery)
             for index, (_, data, image_type) in enumerate(gallery):
                 sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
