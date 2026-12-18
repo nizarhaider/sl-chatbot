@@ -1,0 +1,15 @@
+[Unit]
+Description=SerendibAI CX transcript scoring
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=ubuntu
+WorkingDirectory=/opt/serendibai/voice-agent
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+ExecStart=/opt/serendibai/voice-agent/.venv/bin/python /opt/serendibai/voice-agent/score_cx.py
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full

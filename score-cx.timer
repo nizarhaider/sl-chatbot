@@ -1,0 +1,10 @@
+[Unit]
+Description=Run SerendibAI CX scoring daily
+
+[Timer]
+OnCalendar=*-*-* 06:00:00 Asia/Colombo
+Persistent=true
+Unit=score-cx.service
+
+[Install]
+WantedBy=timers.target
