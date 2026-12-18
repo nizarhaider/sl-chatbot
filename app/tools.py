@@ -314,7 +314,7 @@ VOICE_TOOLS = [
     FunctionSchema(
         "send_product_image",
         "Send the product photo with its details and verified website link when available. Use the exact product name returned by search_products.",
-        {"product_name": {"type": "string"}, "all_views": {"type": "boolean", "description": "Send up to four stored photos of this product."}, "view": {"type": "string", "enum": ["any", "front", "back"], "description": "Send a verified product view when one was requested."}, "color": {"type": "string", "description": "Filter to a color verified in the product photo metadata."}},
+        {"product_name": {"type": "string"}, "count": {"type": "integer", "minimum": 1, "maximum": 4, "description": "Number of distinct photos requested, up to four."}, "all_views": {"type": "boolean", "description": "Send up to four stored photos of this product."}, "view": {"type": "string", "enum": ["any", "front", "back"], "description": "Send a verified product view when one was requested."}, "color": {"type": "string", "description": "Filter to a color verified in the product photo metadata."}},
         ["product_name"],
     ),
     FunctionSchema(
@@ -1035,7 +1035,7 @@ class DatabaseTools:
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
                          and created_at>now()-interval '2 days'
-                       order by created_at desc,id desc limit 50""",
+                       order by created_at desc,id desc limit 15""",
                     (connection_id, phone, exclude_message_id),
                 ).fetchall()
                 return [
@@ -1291,6 +1291,10 @@ class DatabaseTools:
         if product_id:
             excluded = [str(url) for url in arguments.get("exclude_urls", []) if url][:20]
             requested_view = str(arguments.get("view") or "any")
+            try:
+                requested_count = max(1, min(int(arguments.get("count", 4 if arguments.get("all_views") else 1)), 4))
+            except (TypeError, ValueError):
+                requested_count = 4 if arguments.get("all_views") else 1
             def load_stored():
                 with connection() as db:
                     product = db.execute("""select id,name,price,regular_price,currency,description,website_id,website_image_url,website_images,image,image_type,website_variant_stock as variant_stock
@@ -1337,7 +1341,7 @@ class DatabaseTools:
                 if fingerprint not in seen_hashes:
                     seen_hashes.add(fingerprint)
                     unique.append(row)
-            images = unique[:4] if arguments.get("all_views") else unique[:1]
+            images = unique[:requested_count]
             if not images:
                 return {"ok": False, "error": "No photo is available for that exact product."}
             images.sort(key=lambda row: (row.get("metadata") or {}).get("view") != requested_view if requested_view in ("front", "back") else False)
