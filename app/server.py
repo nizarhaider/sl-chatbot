@@ -1668,6 +1668,7 @@ def create_bridge_app():
                         image_args['caption'] = reply
                     sent = await tools.send_product_image(image_args, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
                     if not sent['ok']:
+                        reply = ''
                         if sent.get('code') == 'no_more_views':
                             reply += f'\nThere are no more photos available for {product_photo}.'
                         elif sent.get('code') == 'color_unavailable':
