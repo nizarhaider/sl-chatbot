@@ -1397,6 +1397,9 @@ def create_bridge_app():
                 photo_count = max(1, min(4, raw_photo_count if isinstance(raw_photo_count, int) and not isinstance(raw_photo_count, bool) else 4 if product_photo_intent in ('more', 'similar') else 1))
                 exact_photo = next((p['name'] for p in products if p.get('name', '').casefold() == product_photo.casefold() and p.get('image_available')), '')
                 product_photo = exact_photo if not has_image and media_request in ('product_photos', 'both') else ''
+                if not has_image and media_request in ('product_photos', 'both') and response.get('product_photo') and not exact_photo:
+                    reply = await localize_chat_reply(request.app.state.chat_client, 'I could not verify a photo for the requested item.', history, text)
+                    media_request = 'size_chart' if media_request == 'both' else 'none'
                 if product_photo_intent == 'similar' and not has_image:
                     seed = next((item for item in products if item.get('name') == product_photo), None)
                     if seed:
