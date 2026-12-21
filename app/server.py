@@ -235,28 +235,40 @@ def variant_stock_fallback(text, products, history):
     if len(products) != 1:
         return ''
     requested_size = re.search(r'\b(?:uk\s*)?(\d{1,2})\b', text, re.IGNORECASE)
-    if not requested_size:
-        return ''
     product = products[0]
     matches = []
     for variant in product.get('variant_stock') or []:
         options = variant.get('options') or []
-        size = next((re.search(r'\d{1,2}', str(option.get('value', ''))).group() for option in options if 'size' in str(option.get('name', '')).casefold() and re.search(r'\d{1,2}', str(option.get('value', '')))), '')
-        if size == requested_size.group(1):
-            matches.append(variant.get('in_stock'))
-    if not matches or any(value is None for value in matches):
+        size_options = [str(option.get('value', '')).strip() for option in options if 'size' in str(option.get('name', '')).casefold()]
+        if len(size_options) > 1:
+            return ''
+        if not size_options:
+            continue
+        value = size_options[0]
+        numeric_size = re.search(r'\d{1,2}', value)
+        if requested_size and numeric_size and numeric_size.group() == requested_size.group(1):
+            matches.append((variant.get('in_stock'), value))
+            continue
+        if requested_size:
+            continue
+        label = value.casefold()
+        if (len(label) > 1 and re.search(rf'(?<!\w){re.escape(label)}(?!\w)', text, re.IGNORECASE)) or (len(label) == 1 and re.search(rf'\bsize\s*{re.escape(label)}\b|\b{re.escape(label)}\s*size\b', text, re.IGNORECASE)):
+            matches.append((variant.get('in_stock'), value))
+    if not matches or any(stock is None for stock, _ in matches):
         return ''
-    available = any(matches)
+    if len({size.casefold() for _, size in matches}) != 1:
+        return ''
+    available = any(stock for stock, _ in matches)
     language_sample = ' '.join([text, *(item['text'] for item in history[-6:] if item['role'] == 'user')])
-    size = requested_size.group(1)
+    size = f'UK {requested_size.group(1)}' if requested_size else matches[0][1]
     name = product['name']
     if re.search(r'[\u0b80-\u0bff]', language_sample):
-        return f'UK {size} அளவு {name} ' + ('கையிருப்பில் உள்ளது. ஆர்டர் செய்ய விரும்புகிறீர்களா?' if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?')
+        return f'{size} அளவு {name} ' + ('கையிருப்பில் உள்ளது. ஆர்டர் செய்ய விரும்புகிறீர்களா?' if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?')
     if re.search(r'[\u0d80-\u0dff]', language_sample):
-        return f'UK {size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා. ඇණවුමක් දාන්න කැමතිද?' if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?')
+        return f'{size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා. ඇණවුමක් දාන්න කැමතිද?' if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?')
     if re.search(r'\b(thiyenawada|tiyenawada|nadda|nathi|size eka)\b', language_sample, re.IGNORECASE):
-        return f'UK {size} size eka {name} eke ' + ('thiyenawa. Order eka danna kamathida?' if available else 'danata naha. Wena size ekak balannada?')
-    return f'Size UK {size} is ' + ('in stock' if available else 'out of stock') + f' for {name}.' + (' Would you like to place an order?' if available else ' Would you like to try another size?')
+        return f'{size} size eka {name} eke ' + ('thiyenawa. Order eka danna kamathida?' if available else 'danata naha. Wena size ekak balannada?')
+    return f'Size {size} is ' + ('in stock' if available else 'out of stock') + f' for {name}.' + (' Would you like to place an order?' if available else ' Would you like to try another size?')
 
 
 async def localize_chat_reply(client, reply, history, text):
