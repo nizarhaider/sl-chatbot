@@ -242,6 +242,8 @@ def variant_stock_fallback(text, products, history):
         size_options = [str(option.get('value', '')).strip() for option in options if 'size' in str(option.get('name', '')).casefold()]
         if len(size_options) > 1:
             return ''
+        if any('size' not in str(option.get('name', '')).casefold() for option in options):
+            return ''
         if not size_options:
             continue
         value = size_options[0]
@@ -257,6 +259,8 @@ def variant_stock_fallback(text, products, history):
     if not matches or any(stock is None for stock, _ in matches):
         return ''
     if len({size.casefold() for _, size in matches}) != 1:
+        return ''
+    if len({stock for stock, _ in matches}) != 1:
         return ''
     available = any(stock for stock, _ in matches)
     language_sample = ' '.join([text, *(item['text'] for item in history[-6:] if item['role'] == 'user')])
