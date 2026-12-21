@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import time
+import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -1629,7 +1630,8 @@ def create_bridge_app():
                     for sent in photo_results:
                         if sent.get('ok'):
                             candidate = next((item for item in image_assessment.get('candidate_products', []) if item.get('name') == sent.get('product')), {}) if has_image else next((item for item in products if item.get('name') == sent.get('product')), {})
-                            await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, f"[Product photo sent; product id: {candidate.get('product_id', '')}; product: {sent.get('product', '')}; image URLs: {', '.join(sent.get('image_urls', []))}]", 'sent', 'product-photo:' + message_id + ':' + str(candidate.get('product_id') or sent.get('product', 'item')), message_id, source='linked_device')
+                            candidate_id = candidate.get('product_id') or candidate.get('id') or ''
+                            await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, f"[Product photo sent; product id: {candidate_id}; product: {sent.get('product', '')}; image URLs: {', '.join(sent.get('image_urls', []))}]", 'sent', 'product-photo:' + message_id + ':' + str(candidate_id or sent.get('product', 'item')), message_id, source='linked_device')
                     if not sent_count:
                         code = next((result.get('code') for result in photo_results if result.get('code')), '')
                         if code == 'no_more_views':
@@ -1653,8 +1655,12 @@ def create_bridge_app():
             matching_anchor = next((anchor for anchor in photo_anchors if product_photo and product_photo.casefold() in anchor.casefold()), '')
             if product_photo and not (photo_product.get('product_id') or photo_product.get('id')) and matching_anchor:
                 anchor_id = re.search(r'product id: ([^;]+)', matching_anchor)
-                if anchor_id and anchor_id.group(1).strip():
-                    anchor_products = await tools.photo_products(link['customer_id'], [anchor_id.group(1).strip()])
+                try:
+                    anchor_uuid = str(uuid.UUID(anchor_id.group(1).strip())) if anchor_id else ''
+                except ValueError:
+                    anchor_uuid = ''
+                if anchor_uuid:
+                    anchor_products = await tools.photo_products(link['customer_id'], [anchor_uuid])
                     photo_product = next((p for p in anchor_products if p.get('name', '').casefold() == product_photo.casefold()), {})
             if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (photo_product.get('image_available') or photo_product.get('image') or photo_product.get('website_image_url') or photo_product.get('website_images') or any(p.get('name') == product_photo and p.get('image_url') for p in references.get('website', {}).get('products', [references.get('website', {})]))):
                 try:
@@ -1686,7 +1692,8 @@ def create_bridge_app():
                             reply += '\nSorry, I could not send the photo just now.'
                         localize_reply = True
                     else:
-                        await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, f"[Product photo sent; product id: {image_args.get('product_id', '')}; product: {product_photo}; image URLs: {', '.join(sent.get('image_urls', []))}]", 'sent', 'product-photo:' + message_id, message_id, source='linked_device')
+                        sent_product_id = image_args.get('product_id') or ''
+                        await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, f"[Product photo sent; product id: {sent_product_id}; product: {product_photo}; image URLs: {', '.join(sent.get('image_urls', []))}]", 'sent', 'product-photo:' + message_id, message_id, source='linked_device')
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     return {'reply': '', 'transcription': transcription}
