@@ -1,0 +1,17 @@
+[Unit]
+Description=SerendibAI isolated WhatsApp test runtime
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/opt/serendibai/voice-agent
+Environment=PYTHON_DOTENV_DISABLED=1
+EnvironmentFile=/etc/serendibai/cloud-test.env
+ExecStart=/opt/serendibai/voice-agent/.venv/bin/uvicorn app.cloud_test:app --host 127.0.0.1 --port 8108
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target

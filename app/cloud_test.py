@@ -1,0 +1,182 @@
+import asyncio
+import base64
+import hashlib
+import hmac
+import json
+import logging
+import os
+import re
+from contextlib import asynccontextmanager
+from urllib.parse import urlparse
+
+import httpx
+from fastapi import FastAPI, HTTPException, Request, Response
+
+from app.config import GRAPH_API_VERSION
+from app.server import create_bridge_app
+from app.tools import (
+    DatabaseTools,
+    connection,
+    test_delivery_state,
+    test_reply_recipient,
+    whatsapp_api,
+)
+
+logger = logging.getLogger(__name__)
+
+
+def settings():
+    required = ('CLOUD_TEST_MODE', 'DATABASE_URL', 'CLOUD_TEST_PRODUCTION_DATABASE_URL', 'WHATSAPP_APP_SECRET', 'VERIFY_TOKEN', 'PHONE_NUMBER_ID', 'LINKED_BRIDGE_SECRET', 'CLOUD_TEST_ENV_TOKEN')
+    if any(not os.environ.get(key) for key in required) or os.environ['CLOUD_TEST_MODE'] != '1':
+        raise RuntimeError('Cloud test environment is not configured')
+    test_db = urlparse(os.environ['DATABASE_URL'])
+    production_db = urlparse(os.environ['CLOUD_TEST_PRODUCTION_DATABASE_URL'])
+    if not test_db.hostname or not production_db.hostname or test_db.hostname.replace('-pooler.', '.') == production_db.hostname.replace('-pooler.', '.'):
+        raise RuntimeError('Cloud test database must use a separate endpoint')
+    allow_any = os.environ.get('CLOUD_TEST_ALLOW_ANY') == '1'
+    phones = [phone for phone in os.environ.get('CLOUD_TEST_ALLOWED_PHONES', '').split(',') if phone]
+    if (not allow_any and not phones) or any(not re.fullmatch(r'\d{10,15}', phone) for phone in phones):
+        raise RuntimeError('Configure testers or explicitly allow any sender')
+    if not (os.environ.get('WHATSAPP_ACCESS_TOKEN') or os.environ.get('WHATSAPP_TOKEN')):
+        raise RuntimeError('Cloud test token is missing')
+    return None if allow_any else set(phones)
+
+
+def check_marker():
+    with connection() as db:
+        row = db.execute('select token from portal_test_environment limit 1').fetchone()
+    if not row or not hmac.compare_digest(row['token'], os.environ['CLOUD_TEST_ENV_TOKEN']):
+        raise RuntimeError('Cloud test database marker is missing or invalid')
+
+
+def mark_interrupted():
+    with connection() as db:
+        db.execute("update portal_test_events set status='interrupted' where status='processing'")
+
+
+@asynccontextmanager
+async def lifespan(app):
+    app.state.allowed = settings()
+    await asyncio.to_thread(check_marker)
+    await asyncio.to_thread(mark_interrupted)
+    app.state.bridge = create_bridge_app()
+    app.state.locks = {}
+    async with app.state.bridge.router.lifespan_context(app.state.bridge):
+        yield
+
+
+app = FastAPI(lifespan=lifespan)
+
+
+@app.get('/webhook')
+async def verify(request: Request):
+    if request.query_params.get('hub.mode') != 'subscribe' or not hmac.compare_digest(request.query_params.get('hub.verify_token', ''), os.environ['VERIFY_TOKEN']):
+        raise HTTPException(403)
+    return Response(request.query_params.get('hub.challenge', ''), media_type='text/plain')
+
+
+async def media_bytes(media_id):
+    if not re.fullmatch(r'\d+', media_id):
+        raise ValueError('Invalid media ID')
+    token = os.environ.get('WHATSAPP_ACCESS_TOKEN') or os.environ['WHATSAPP_TOKEN']
+    headers = {'Authorization': 'Bearer ' + token}
+    async with httpx.AsyncClient(timeout=15) as client:
+        info = await client.get(f'https://graph.facebook.com/{GRAPH_API_VERSION}/{media_id}', headers=headers)
+        info.raise_for_status()
+        url = info.json()['url']
+        parsed = urlparse(url)
+        if parsed.scheme != 'https' or parsed.hostname not in ('lookaside.fbsbx.com', 'graph.facebook.com'):
+            raise ValueError('Invalid media URL')
+        async with client.stream('GET', url, headers=headers) as response:
+            response.raise_for_status()
+            chunks = bytearray()
+            async for chunk in response.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > 5_000_000:
+                    raise ValueError('Media too large')
+            return bytes(chunks)
+
+
+def reserve_message(phone, message_id, text):
+    with connection() as db:
+        link = db.execute('''select l.id::text,l.customer_id::text,l.agent_id::text from portal_test_config t
+            join portal_whatsapp_links l on l.id=t.connection_id
+            join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
+            where l.enabled and l.message_replies_enabled and a.status<>'archived' limit 1''').fetchone()
+        if not link:
+            return None
+        event = db.execute("insert into portal_test_events(provider_message_id,status) values(%s,'processing') on conflict(provider_message_id) do update set status='processing' where portal_test_events.status='retryable' returning provider_message_id", (message_id,)).fetchone()
+        if not event:
+            logger.warning('Test message already recorded; inspect its status before any retry')
+            return None
+        db.execute('''insert into portal_messages(customer_id,agent_id,connection_id,contact_phone,direction,body,status,source,provider_message_id)
+            values(%s,%s,%s,%s,'inbound',%s,'received','cloud_api',%s) on conflict do nothing returning id''',
+            (link['customer_id'], link['agent_id'], link['id'], phone, text, message_id)).fetchone()
+        return link
+
+
+def mark_event(message_id, status):
+    with connection() as db:
+        db.execute('update portal_test_events set status=%s where provider_message_id=%s', (status, message_id))
+
+
+@app.post('/webhook')
+async def webhook(request: Request):
+    body = await request.body()
+    signature = 'sha256=' + hmac.new(os.environ['WHATSAPP_APP_SECRET'].encode(), body, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(signature, request.headers.get('x-hub-signature-256', '')):
+        raise HTTPException(403)
+    await asyncio.to_thread(check_marker)
+    data = json.loads(body)
+    if data.get('object') != 'whatsapp_business_account':
+        raise HTTPException(400)
+    for entry in data.get('entry', []):
+        for change in entry.get('changes', []):
+            value = change.get('value', {})
+            if value.get('metadata', {}).get('phone_number_id') != os.environ['PHONE_NUMBER_ID']:
+                continue
+            for message in value.get('messages', []):
+                phone, message_id = message.get('from', ''), message.get('id', '')
+                if not re.fullmatch(r'\d{10,15}', phone) or (request.app.state.allowed is not None and phone not in request.app.state.allowed) or not isinstance(message_id, str) or not message_id or len(message_id) > 128:
+                    continue
+                kind = message.get('type')
+                if kind not in ('text', 'image'):
+                    continue
+                text = ((message.get('text') or {}).get('body') or '') if kind == 'text' else ((message.get('image') or {}).get('caption') or '[Photo attached]')
+                if not isinstance(text, str) or not text.strip() or len(text) > 4000:
+                    continue
+                lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
+                async with lock:
+                    image = await media_bytes((message.get('image') or {}).get('id', '')) if kind == 'image' else b''
+                    link = await asyncio.to_thread(reserve_message, phone, message_id, text)
+                    if not link:
+                        continue
+                    recipient_token = test_reply_recipient.set(phone)
+                    delivery_state = {'attempted': False}
+                    delivery_token = test_delivery_state.set(delivery_state)
+                    try:
+                        recipient = phone + '@s.whatsapp.net'
+                        payload = {'connection': link['id'], 'peer': phone, 'recipient': recipient, 'sender_phone': phone,
+                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false'}
+                        if image:
+                            payload['image'] = base64.b64encode(image).decode()
+                        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=request.app.state.bridge), base_url='http://test') as client:
+                            response = await client.post('/message', json=payload, headers={'Authorization': 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']}, timeout=150)
+                            response.raise_for_status()
+                        reply = response.json().get('reply', '').strip()
+                        if reply:
+                            sent = await whatsapp_api.send_text_message(phone, reply)
+                            if not sent:
+                                raise RuntimeError('Test reply could not be sent')
+                            if sent:
+                                await DatabaseTools().record_message(link['customer_id'], link['agent_id'], link['id'], phone, reply, 'sent', sent, message_id, source='cloud_api')
+                        await asyncio.to_thread(mark_event, message_id, 'completed')
+                    except Exception:
+                        status = 'ambiguous' if delivery_state['attempted'] else 'retryable'
+                        await asyncio.to_thread(mark_event, message_id, status)
+                        logger.exception('Test message failed with status %s', status)
+                        raise
+                    finally:
+                        test_delivery_state.reset(delivery_token)
+                        test_reply_recipient.reset(recipient_token)
+    return Response('EVENT_RECEIVED')

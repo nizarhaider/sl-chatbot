@@ -95,6 +95,15 @@ def photo_product_in_stock(product):
     return product.get('website_in_stock') is True or (product.get('website_id') is None and isinstance(product.get('stock'), (int, float)) and product['stock'] > 0)
 
 
+async def chat_is_manual(connection_id, recipient, secret):
+    if os.environ.get('CLOUD_TEST_MODE') == '1':
+        return False
+    async with httpx.AsyncClient(timeout=5) as client:
+        response = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
+        response.raise_for_status()
+        return response.json().get('manual', True)
+
+
 async def send_isavra_size_chart(client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text):
     chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
     if not chart:
@@ -104,11 +113,8 @@ async def send_isavra_size_chart(client, tools, link, references, connection_id,
     sent = False
     if chart and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
         try:
-            async with httpx.AsyncClient(timeout=5) as http_client:
-                response = await http_client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
-                response.raise_for_status()
-                if response.json().get('manual', True):
-                    return {'reply': '', 'manual_handover': True}
+            if await chat_is_manual(connection_id, recipient, secret):
+                return {'reply': '', 'manual_handover': True}
             sent = await whatsapp_api.send_image_message(recipient, '', base64.b64decode(chart['image']), chart.get('image_type') or 'image/jpeg', connection_id)
         except (httpx.HTTPError, ValueError, binascii.Error):
             logger.exception('Size chart delivery failed')
@@ -1032,12 +1038,11 @@ def create_bridge_app():
     @asynccontextmanager
     async def bridge_lifespan(app):
         app.state.chat_client = genai.Client(api_key=os.environ['GEMINI_API_KEY'])
-        retries = asyncio.create_task(retry_notifications())
-        catalogue = asyncio.create_task(refresh_catalogue())
+        tasks = [] if os.environ.get('CLOUD_TEST_MODE') == '1' else [asyncio.create_task(retry_notifications()), asyncio.create_task(refresh_catalogue())]
         yield
-        retries.cancel()
-        catalogue.cancel()
-        await asyncio.gather(retries, catalogue, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await app.state.chat_client.aio.aclose()
         await call_state.close()
         close_pool()
@@ -1191,6 +1196,9 @@ def create_bridge_app():
         if not data:
             return {'reply': '', 'transcription': transcription}
         link, references = data
+        if os.environ.get('CLOUD_TEST_MODE') == '1':
+            link['tools'] = []
+            link['portal_tools'] = []
         isavra = link.get('company_name', '').casefold().startswith('isavra')
         if isavra and is_size_chart_request(text):
             result = await send_isavra_size_chart(request.app.state.chat_client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text)
@@ -1225,7 +1233,7 @@ def create_bridge_app():
             labeled = [item for item in exact_matches if normalized_product_text(item.get('name', '')) and normalized_product_text(item.get('name', '')) in label]
             exact = labeled[0] if len(labeled) == 1 else exact_matches[0] if len(exact_matches) == 1 else None
             if not exact and not exact_matches and ranked_products:
-                exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], ranked_products[:6], link['customer_id'], text)
+                exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], ranked_products[:1], link['customer_id'], text)
             relevant = ([exact] if exact else []) + [item for item in ranked_products if item is not exact and float(item.get('score') or 0) >= 0.80][:5]
             image_assessment.update(matches=[exact['name']] if exact else [], similar_matches=[item['name'] for item in relevant if item is not exact][:4], candidate_products=relevant)
             product_ids = [item['product_id'] for item in relevant]
@@ -1618,11 +1626,8 @@ def create_bridge_app():
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
                 if document:
                     try:
-                        async with httpx.AsyncClient(timeout=5) as client:
-                            status = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
-                            status.raise_for_status()
-                            if status.json().get('manual', True):
-                                return {'reply': '', 'transcription': transcription}
+                        if await chat_is_manual(connection_id, recipient, secret):
+                            return {'reply': '', 'transcription': transcription}
                         sent = await whatsapp_api.send_image_message(recipient, '', base64.b64decode(document['image']), document.get('image_type') or 'image/jpeg', connection_id)
                         if sent:
                             await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, '[Size chart image sent]', 'sent', 'chart-reply:' + message_id, message_id, source='linked_device')
@@ -1635,11 +1640,8 @@ def create_bridge_app():
                         localize_reply = True
             if photo_options and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 try:
-                    async with httpx.AsyncClient(timeout=5) as client:
-                        status = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
-                        status.raise_for_status()
-                        if status.json().get('manual', True):
-                            return {'reply': '', 'transcription': transcription}
+                    if await chat_is_manual(connection_id, recipient, secret):
+                        return {'reply': '', 'transcription': transcription}
                     photo_context = CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id)
                     photo_results = []
                     if photo_preface:
@@ -1697,11 +1699,8 @@ def create_bridge_app():
                     photo_product = next((p for p in anchor_products if p.get('name', '').casefold() == product_photo.casefold()), {})
             if product_photo and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient) and (photo_product.get('image_available') or photo_product.get('image') or photo_product.get('website_image_url') or photo_product.get('website_images') or any(p.get('name') == product_photo and p.get('image_url') for p in references.get('website', {}).get('products', [references.get('website', {})]))):
                 try:
-                    async with httpx.AsyncClient(timeout=5) as client:
-                        status = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
-                        status.raise_for_status()
-                        if status.json().get('manual', True):
-                            return {'reply': '', 'transcription': transcription}
+                    if await chat_is_manual(connection_id, recipient, secret):
+                        return {'reply': '', 'transcription': transcription}
                     image_urls = photo_product.get('website_images') or []
                     image_url = image_urls[0] if isinstance(image_urls, list) and image_urls else photo_product.get('website_image_url') or ''
                     gallery = product_photo_all_views or product_photo_intent == 'more' or photo_count > 1

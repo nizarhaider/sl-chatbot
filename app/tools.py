@@ -8,6 +8,7 @@ import math
 import os
 import re
 import socket
+from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from html.parser import HTMLParser
@@ -32,6 +33,8 @@ from app.config import (
     PERMISSION_TEMPLATE,
 )
 
+test_reply_recipient = ContextVar("test_reply_recipient", default="")
+test_delivery_state = ContextVar("test_delivery_state", default=None)
 logger = logging.getLogger(__name__)
 STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "send_knowledge_image", "read_whatsapp_chat", "end_call")
 _pool = None
@@ -1858,8 +1861,12 @@ class WhatsAppAPI:
 
     async def send_text_message(self, phone, body):
         recipient = normalize_phone_number(phone)
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and (recipient or "").lstrip("+") != test_reply_recipient.get():
+            return None
         if not recipient:
             return None
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and test_delivery_state.get() is not None:
+            test_delivery_state.get()["attempted"] = True
         try:
             result = await self.request(
                 "messages",
@@ -1876,6 +1883,9 @@ class WhatsAppAPI:
             return None
 
     async def send_linked_text(self, connection_id, peer, body):
+        if os.environ.get("CLOUD_TEST_MODE") == "1":
+            phone = peer.split("@", 1)[0]
+            return bool(await self.send_text_message(phone, body))
         if not re.fullmatch(r"\d{10,20}@(lid|s\.whatsapp\.net)", peer) or not body.strip():
             return False
         try:
@@ -1892,10 +1902,17 @@ class WhatsAppAPI:
             return False
 
     async def send_image_message(self, phone, caption, content, content_type, connection_id=""):
+        if os.environ.get("CLOUD_TEST_MODE") == "1":
+            phone = phone.split("@", 1)[0]
+            if phone != test_reply_recipient.get():
+                return False
+            connection_id = ""
         recipient = phone if connection_id and re.fullmatch(r"\d{10,20}@(lid|s\.whatsapp\.net)", phone) else normalize_phone_number(phone)
         if not recipient:
             return False
         content, content_type = optimize_whatsapp_image(content, content_type)
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and test_delivery_state.get() is not None:
+            test_delivery_state.get()["attempted"] = True
         if connection_id:
             client = httpx.AsyncClient(timeout=35)
             try:
