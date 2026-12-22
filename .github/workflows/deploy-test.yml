@@ -1,0 +1,37 @@
+name: Deploy test voice agent
+
+on:
+  push:
+    branches: [test/isavra-staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-agent-test
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.SERENDIBAI_EC2_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          printf '%s\n' '13.207.194.210 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbPz7iUsRQYlcb36RgLnK71FWyZ+IIioep7eq8clRwj' >> ~/.ssh/known_hosts
+
+      - name: Deploy isolated test runtime
+        run: |
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo install -d -o ubuntu -g ubuntu /opt/serendibai/voice-agent-test'
+          rsync -az --delete --exclude=.env --exclude=.venv --exclude=.git \
+            -e "ssh -i $HOME/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15" \
+            ./ ubuntu@13.207.194.210:/opt/serendibai/voice-agent-test/
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cd /opt/serendibai/voice-agent-test && /usr/local/bin/uv sync --no-dev && sudo install -D -m 644 linked-device/serendib-cloud-test-branch.conf /etc/systemd/system/serendib-cloud-test.service.d/branch.conf && sudo systemctl daemon-reload && sudo systemctl restart serendib-cloud-test.service'
+          printf '%s\n' "$GITHUB_SHA" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cat > /opt/serendibai/voice-agent-test/.deployed-commit'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; sudo systemctl status serendib-cloud-test.service --no-pager -l; exit 1'
