@@ -1199,6 +1199,8 @@ class DatabaseTools:
         return config
 
     async def execute(self, name, arguments, context):
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and name == "book_appointment":
+            return {"ok": False, "error": "This tool is disabled in testing."}
         config = await self.agent_config(context)
         if name not in config["enabled_tools"]:
             return {"ok": False, "error": "This tool is disabled."}
@@ -1716,7 +1718,7 @@ class DatabaseTools:
                     ),
                 ).fetchone()
                 row["id"] = str(row["id"])
-                if row["created"]:
+                if row["created"] and os.environ.get("CLOUD_TEST_MODE") != "1":
                     db.execute(
                         """with event as (insert into portal_notification_events(order_id) values(%s) on conflict do nothing returning order_id),
                            recipients as (select event.order_id,'email' as channel,unnest(s.emails) as destination from event
@@ -1768,13 +1770,14 @@ class DatabaseTools:
                     ),
                 ).fetchone()
                 row["id"] = str(row["id"])
-                db.execute(
-                    """insert into portal_ticket_notification_deliveries(ticket_id,channel,destination)
-                       select %s::uuid,'email',unnest(emails) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
-                       union all select %s::uuid,'whatsapp',r.destination from portal_notification_settings s cross join lateral unnest(s.whatsapp_numbers) r(destination) where s.customer_id=%s::uuid and s.ticket_enabled and regexp_replace(r.destination,'[^0-9]','','g')<>regexp_replace(%s,'[^0-9]','','g')
-                       on conflict do nothing""",
-                    (row["id"], customer_id, row["id"], customer_id, context.caller_phone),
-                )
+                if os.environ.get("CLOUD_TEST_MODE") != "1":
+                    db.execute(
+                        """insert into portal_ticket_notification_deliveries(ticket_id,channel,destination)
+                           select %s::uuid,'email',unnest(emails) from portal_notification_settings where customer_id=%s::uuid and ticket_enabled
+                           union all select %s::uuid,'whatsapp',r.destination from portal_notification_settings s cross join lateral unnest(s.whatsapp_numbers) r(destination) where s.customer_id=%s::uuid and s.ticket_enabled and regexp_replace(r.destination,'[^0-9]','','g')<>regexp_replace(%s,'[^0-9]','','g')
+                           on conflict do nothing""",
+                        (row["id"], customer_id, row["id"], customer_id, context.caller_phone),
+                    )
                 db.execute(
                     "insert into portal_events(customer_id,agent_id,action,detail) values(%s,%s,'ticket.created',%s)",
                     (customer_id, agent_id, f"{customer} · {subject}"),

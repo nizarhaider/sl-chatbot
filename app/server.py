@@ -1197,8 +1197,9 @@ def create_bridge_app():
             return {'reply': '', 'transcription': transcription}
         link, references = data
         if os.environ.get('CLOUD_TEST_MODE') == '1':
-            link['tools'] = []
-            link['portal_tools'] = []
+            allowed = {'create_order', 'create_ticket'}
+            link['tools'] = [tool for tool in link.get('tools', []) if tool in allowed]
+            link['portal_tools'] = [tool for tool in link.get('portal_tools', []) if tool in allowed]
         isavra = link.get('company_name', '').casefold().startswith('isavra')
         if isavra and is_size_chart_request(text):
             result = await send_isavra_size_chart(request.app.state.chat_client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text)
@@ -1395,9 +1396,10 @@ def create_bridge_app():
                     response.update(media_request='none', product_photo='', product_photo_intent='single', product_photo_color='', product_photo_all_views=False, product_photo_view='any', knowledge_image='', order_confirmation=False)
                     if cancellation.get('ok'):
                         try:
-                            async with httpx.AsyncClient(timeout=30) as client:
-                                notice = await client.post('https://portal.serendibai.lk/api/order-cancellation-notification', headers={'Authorization': f'Bearer {secret}'}, json={'order_id': cancellation['order']['id']})
-                                notice.raise_for_status()
+                            if os.environ.get('CLOUD_TEST_MODE') != '1':
+                                async with httpx.AsyncClient(timeout=30) as client:
+                                    notice = await client.post('https://portal.serendibai.lk/api/order-cancellation-notification', headers={'Authorization': f'Bearer {secret}'}, json={'order_id': cancellation['order']['id']})
+                                    notice.raise_for_status()
                             reply = await localize_chat_reply(request.app.state.chat_client, 'Your order has been cancelled.', history, text)
                         except httpx.HTTPError:
                             logger.exception('Order cancellation notification failed')
@@ -1419,9 +1421,10 @@ def create_bridge_app():
                     ticket_result = await tools.create_text_ticket({'customer_name': 'WhatsApp customer', 'subject': ticket_data.get('subject', ''), 'description': ticket_data.get('description', '')}, ticket_context)
                     if ticket_result.get('ok'):
                         try:
-                            async with httpx.AsyncClient(timeout=30) as client:
-                                notification = await client.post('https://portal.serendibai.lk/api/ticket-notification', headers={'Authorization': f'Bearer {secret}'}, json={'ticket_id': ticket_result['ticket']['id']})
-                                notification.raise_for_status()
+                            if os.environ.get('CLOUD_TEST_MODE') != '1':
+                                async with httpx.AsyncClient(timeout=30) as client:
+                                    notification = await client.post('https://portal.serendibai.lk/api/ticket-notification', headers={'Authorization': f'Bearer {secret}'}, json={'ticket_id': ticket_result['ticket']['id']})
+                                    notification.raise_for_status()
                         except httpx.HTTPError:
                             logger.exception('Ticket notification failed')
                             ticket_result = {'ok': False}
@@ -1532,7 +1535,7 @@ def create_bridge_app():
                                 reply = f'Your order request has been recorded. Bank details:\n{details}\nPlease send the payment receipt here. A member of our team will call you to confirm the order.'
                         if isavra:
                             reply = 'Your order request is recorded. A human agent will take it from here. Thank you.'
-                        if placed.get('order', {}).get('created'):
+                        if placed.get('order', {}).get('created') and os.environ.get('CLOUD_TEST_MODE') != '1':
                             async def notify_order():
                                 try:
                                     async with httpx.AsyncClient(timeout=30) as client:
