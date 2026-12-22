@@ -1265,6 +1265,23 @@ class DatabaseTools:
                         await asyncio.gather(*(self.live_product_stock(website, product) for product in fallback_products if product.get("website_id")))
             else:
                 result = await asyncio.to_thread(self._execute, name, arguments, context, config)
+            if name == "create_order" and os.environ.get("CLOUD_TEST_MODE") == "1" and result.get("order", {}).get("created"):
+                try:
+                    def configured_test_recipients():
+                        with connection() as db:
+                            return db.execute(
+                                "select whatsapp_numbers from portal_notification_settings where customer_id=%s and order_enabled",
+                                (context.customer_id,),
+                            ).fetchone()
+                    recipients = await asyncio.to_thread(configured_test_recipients)
+                    tester = normalize_phone_number(test_reply_recipient.get())
+                    configured = {normalize_phone_number(value) for value in (recipients or {}).get("whatsapp_numbers", [])}
+                    if tester and tester in configured:
+                        sent = await whatsapp_api.send_text_message(tester, f"[TEST ORDER] Order {result['order']['id']} was recorded in the test account.")
+                        if not sent:
+                            logger.warning("Test order alert delivery failed")
+                except (psycopg.Error, httpx.HTTPError, OSError, TypeError, ValueError, RuntimeError) as error:
+                    logger.warning("Test order alert failed: %s", type(error).__name__)
             if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
