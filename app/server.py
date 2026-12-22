@@ -142,6 +142,45 @@ async def describe_chat_image(client, part, text):
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
+async def compare_catalogue_images(client, part, candidates, customer_id, text):
+    def load():
+        with connection() as db:
+            return db.execute("""select p.id::text as product_id,i.url,i.image from portal_product_images i
+                join portal_products p on p.id=i.product_id
+                where p.customer_id=%s and p.status='active' and i.url=any(%s) and i.image is not null""",
+                (customer_id, [item['url'] for item in candidates])).fetchall()
+    try:
+        rows = await asyncio.to_thread(load)
+        images = {(row['product_id'], row['url']): bytes(row['image']) for row in rows}
+        compared = set()
+        content = [part, 'Compare the customer image with these catalogue images. The customer image may be a crop, screenshot, or different view. Identify the same garment only when distinctive visible details support it; do not confuse similar items or assume matching colour alone is enough. If uncertain or multiple garments match, return an empty product_id. Customer request: ' + text[:1000]]
+        for item in candidates:
+            image_data = images.get((item['product_id'], item['url']))
+            if image_data:
+                try:
+                    with Image.open(BytesIO(image_data)) as image:
+                        image = ImageOps.exif_transpose(image).convert('RGB')
+                        image.thumbnail((768, 768))
+                        output = BytesIO()
+                        image.save(output, format='JPEG')
+                except (OSError, ValueError):
+                    logger.warning('Could not read catalogue image for product %s', item['product_id'])
+                    continue
+                compared.add(item['product_id'])
+                content.extend(['Catalogue product ID: ' + item['product_id'], genai.types.Part.from_bytes(data=output.getvalue(), mime_type='image/jpeg')])
+        if len(content) == 2:
+            return None
+        result = await client.aio.models.generate_content(
+            model=os.environ.get('IMAGE_CHAT_MODEL', 'gemini-3.1-flash-lite'), contents=content,
+            config=genai.types.GenerateContentConfig(response_mime_type='application/json', response_json_schema={'type': 'object', 'properties': {'product_id': {'type': 'string'}}, 'required': ['product_id']}))
+        response = json.loads(result.text or '{}')
+        product_id = response.get('product_id') if isinstance(response, dict) else None
+        return next((item for item in candidates if item['product_id'] == product_id and product_id in compared), None)
+    except (genai_errors.APIError, psycopg.Error, KeyError, OSError, RuntimeError, TimeoutError, ValueError):
+        logger.exception('Could not compare catalogue images')
+        return None
+
+
 async def save_chat_image_context(connection_id, message_id, assessment, text):
     matches = ', '.join(assessment['matches']) or 'no exact catalogue match'
     similar = ', '.join(assessment.get('similar_matches', []))
@@ -1181,22 +1220,12 @@ def create_bridge_app():
                 if product_id and (product_id not in by_product or float(item.get('score') or 0) > float(by_product[product_id].get('score') or 0)):
                     by_product[product_id] = item
             ranked_products = sorted(by_product.values(), key=lambda item: float(item.get('score') or 0), reverse=True)
-            ranked_products = [item for item in ranked_products if item.get('exact_image') or photo_type_compatible(image_assessment['garment_type'], item)]
             exact_matches = [item for item in ranked_products if item.get('exact_image')]
             label = normalized_product_text(image_assessment.get('product_label', ''))
             labeled = [item for item in exact_matches if normalized_product_text(item.get('name', '')) and normalized_product_text(item.get('name', '')) in label]
-            labeled_visual = [item for item in ranked_products if normalized_product_text(item.get('name', '')) and normalized_product_text(item.get('name', '')) in label and float(item.get('score') or 0) >= 0.78]
-            exact = labeled[0] if len(labeled) == 1 else labeled_visual[0] if len(labeled_visual) == 1 else exact_matches[0] if len(exact_matches) == 1 else None
+            exact = labeled[0] if len(labeled) == 1 else exact_matches[0] if len(exact_matches) == 1 else None
             if not exact and not exact_matches and ranked_products:
-                first_score = float(ranked_products[0].get('score') or 0)
-                next_score = float(ranked_products[1].get('score') or 0) if len(ranked_products) > 1 else 0
-                candidate = ranked_products[0]
-                colors = {'black', 'white', 'red', 'blue', 'green', 'pink', 'purple', 'yellow', 'orange', 'brown', 'maroon', 'beige', 'grey', 'gray', 'cream', 'navy'}
-                seen_colors = set(normalized_product_text(image_assessment.get('primary_color', '')).split()) & colors
-                candidate_colors = set(normalized_product_text(candidate.get('name', '') + ' ' + candidate.get('description', '')).split()) & colors
-                color_ok = not seen_colors or not candidate_colors or bool(seen_colors & candidate_colors)
-                if first_score >= 0.92 and first_score - next_score >= 0.04 and color_ok:
-                    exact = ranked_products[0]
+                exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], ranked_products[:6], link['customer_id'], text)
             relevant = ([exact] if exact else []) + [item for item in ranked_products if item is not exact and float(item.get('score') or 0) >= 0.80][:5]
             image_assessment.update(matches=[exact['name']] if exact else [], similar_matches=[item['name'] for item in relevant if item is not exact][:4], candidate_products=relevant)
             product_ids = [item['product_id'] for item in relevant]
@@ -1272,13 +1301,17 @@ def create_bridge_app():
         await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         photo_options = []
         photo_preface = False
+        chart_data = await tools.text_reply_data(connection_id, 'size chart')
+        if chart_data:
+            known_docs = {doc['id'] for doc in references['knowledge']}
+            references['knowledge'].extend(doc for doc in chart_data[1]['knowledge'] if doc['id'] not in known_docs and doc.get('image'))
         photo_send_candidates = {}
         if link.get('website_url') and re.search(r'\b(link|url|page|website)\b', text, re.IGNORECASE):
             website = await tools.website_search(link['website_url'], recent['name'] if recent else text)
             if website:
                 references['website'] = website
         instructions = [shared_persona(link), 'For website products, stock is only confirmed by current website_in_stock or variant_stock data. Listed options and product-level stock do not confirm a particular size or colour. Match size and colour values case-insensitively after removing spaces and punctuation. If the customer asks for a size without specifying colour and only some colours are in stock, say which colours are available instead of saying the size is out of stock. For a question about a particular size, colour, or size-colour option, answer that option first. If it is unavailable and the catalogue lists other in-stock sizes for the same item and colour, briefly provide those sizes; do not add other colours or products unless asked. For stock questions, use the same live search_products results as voice. If the requested item or option is unavailable, answer that first and include catalogue-supported in-stock sizes for the same colour when available. Carry the specific product from recent messages into a follow-up size query, even when the customer shortens its catalogue name. For follow-up availability questions, carry forward the most recently requested size and colour, answer that combination, and mention other in-stock sizes only when the requested size is unavailable. Do not rely on earlier chat claims about stock. If a recent customer message contains a saved photo assessment, reuse its exact visual match and description; do not ask them to identify the photo again. For a photo follow-up, keep the pictured garment colour separate from catalogue variant colours. Never describe the photo as green based only on a green stock variant; state the photo colour and variant availability separately, and say if either is unclear. Use the exact product from the earlier conversation; do not substitute a similar dress. Use only supplied workspace reference data and business instructions for factual claims; never guess, invent, or fill gaps. Product material, fabric and composition can only come from that product’s supplied description or attributes; never infer it from its name. If a customer asks for a business fact that the supplied data does not establish or contradicts, set business_fact_status to team_followup, create a concise ticket with the question and context when create_ticket is enabled, and do not guess. Use needs_customer_input only when the customer can resolve the gap by providing personal details or clarifying their request. Use verified only when the supplied data supports the answer. Offer team follow-up only after ticket creation and notification succeed. Follow text-specific instructions; call instructions and opening greetings do not apply. Reply in the sender’s language without asking them to choose. Keep replies concise. Do not claim actions or changes before they succeed. If asked to do something unavailable in chat, explain that a team member can help. When a product page URL is present in the reference data and the customer asks for the link, provide that exact URL; never substitute an internal product ID. At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. For broad product requests, offer up to three matching catalogue choices with prices when known, then ask which option they prefer. The chat handler sends a separate image for each listed option when its photo is available, so do not ask whether they want photos. If they are unsure, ask one short preference question or recommend one relevant catalogue item based on what they said.', ORDER_SAFETY, (link['text_reply_instructions'] or '').strip()]
-        instructions.append('When a customer sends a product photo, answer the question they asked about it. Do not send product images unless they clearly request photos in the current message. For direct availability questions, give the requested item and option status first. If that size is unavailable, add catalogue-supported in-stock sizes for the same colour in one concise sentence. Treat an availability check as a factual question rather than buying intent; do not add a sales call to action, unrelated products, follow-up questions, unrelated details, or media unless the customer asks for them or they are needed to resolve ambiguity. When they repeat an earlier question, avoid repeating the same explanation or alternatives.')
+        instructions.append('When a customer sends a product photo, answer the question they asked about it. Do not send product images unless they clearly request photos in the current message. For direct availability questions, give the requested item and option status first. If that size is unavailable, add catalogue-supported in-stock sizes for the same colour in one concise sentence. Treat an availability check as a factual question rather than buying intent; do not add a sales call to action, unrelated products, unrelated details, or media unless requested or needed to resolve ambiguity. After confirming an available product or recommending an available alternative, ask whether they would like a relevant size chart. Do not repeat the offer if already made or the customer has declined, and do not offer a chart when none applies. When they repeat an earlier question, avoid repeating the same explanation or alternatives.')
         instructions.append('When variant_price_summary is present, state which selected piece or option each price applies to. Never present the lowest parent or set price as the total price for all pieces. If component-level prices are unavailable, say the price depends on the selected piece and do not imply the lowest price covers the full set.')
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
@@ -1292,7 +1325,7 @@ def create_bridge_app():
                 instructions.append('For a customer asking whether the item in an attached photo is available, answer its live stock status and set media_request to product_photos so the exact item photo is sent when identified; this intent applies in every language and does not require a separate request to send the photo.')
                 instructions.append('Product photos being sent with this reply: ' + json.dumps(photo_options, ensure_ascii=False) + '. Do not mention that photos are included or being sent. If empty, do not claim an image will be sent.')
         if isavra:
-            instructions.append("Isavra apparel flow: for a requested item, verify the exact product and requested size against live variant stock before promising availability. Check each item separately when several are requested. Answer the customer's question first; when sizing is relevant, make the size chart an optional offer and send it only if requested or clearly accepted. Use the saved chart mapping: UK 06 XS, UK 08 S (bust 33–34, waist 27–28, hip 36–37 inches), UK 10 M, UK 12 L, UK 14 XL; use the saved image for exact ranges. For a blazer or blazer dress, never use the general chart. Map alpha and UK size labels only when the saved mapping or that product's options support it. Give available sizes in the product's listed labels. Do not claim a neighboring or larger size will fit without product-specific measurement evidence; ask for the customer's measurements when they want fit advice. Answer stock-only questions directly. For a question about one size, colour, or size-colour combination, state the requested option's status first; if it is unavailable, list only catalogue-supported in-stock sizes for the same colour. Do not add an order prompt to stock-only answers. For product questions, answer what was asked and then ask if they would like to place an order; do not mention fulfillment or payment until they say yes. For multi-piece products, use verified option prices to state the price of each requested piece and the total when the customer asks about the full set; say that pieces are sold separately when applicable. Do not use a single parent price as the full set price or total pieces when any component price is missing. The active offer runs through 3 January 2027 for eligible website items priced below LKR 2,500. When a verified regular price is above the current price, explain that it is already discounted and give both prices; do not offer an extra discount. Pickup is available in Kiribathgoda. The exact street address or landmark is not in the saved business information; never invent one. If asked for the exact pickup point, say only Kiribathgoda is listed and ask whether they would still like pickup. If an image is attached, identify the requested item cautiously; never claim an exact match without evidence.")
+            instructions.append("Isavra apparel flow: for a requested item, verify the exact product and requested size against live variant stock before promising availability. Check each item separately when several are requested. Answer the customer's question first; when sizing is relevant, make the size chart an optional offer and send it only if requested or clearly accepted. Use the saved chart mapping: UK 06 XS, UK 08 S (bust 33–34, waist 27–28, hip 36–37 inches), UK 10 M, UK 12 L, UK 14 XL; use the saved image for exact ranges. For a blazer or blazer dress, never use the general chart. Map alpha and UK size labels only when the saved mapping or that product's options support it. Give available sizes in the product's listed labels. Do not claim a neighboring or larger size will fit without product-specific measurement evidence; ask for the customer's measurements when they want fit advice. Answer stock-only questions directly. For a question about one size, colour, or size-colour combination, state the requested option's status first; if it is unavailable, list only catalogue-supported in-stock sizes for the same colour. Do not add an order prompt to stock-only answers. For product questions, answer what was asked and offer a relevant size chart after a positive availability confirmation or an in-stock alternative, unless already offered or declined; do not mention fulfillment or payment until they say yes. For multi-piece products, use verified option prices to state the price of each requested piece and the total when the customer asks about the full set; say that pieces are sold separately when applicable. Do not use a single parent price as the full set price or total pieces when any component price is missing. The active offer runs through 3 January 2027 for eligible website items priced below LKR 2,500. When a verified regular price is above the current price, explain that it is already discounted and give both prices; do not offer an extra discount. Pickup is available in Kiribathgoda. The exact street address or landmark is not in the saved business information; never invent one. If asked for the exact pickup point, say only Kiribathgoda is listed and ask whether they would still like pickup. If an image is attached, identify the requested item cautiously; never claim an exact match without evidence.")
             instructions.append("For a customer asking about a colour in a photo, answer the colour question in text before any photo is sent. Check current variant_stock: if the requested colour is unavailable but another colour is confirmed in stock, say the requested colour is unavailable and name the available colour. If colour stock is not listed, say you cannot confirm another colour; do not infer stock from the product name or photo. Never send a product photo as the only response to a question. Keep the reply warm and concise.")
             if has_image:
                 instructions.append('For this photo enquiry, skip the order prompt. Give a brief availability answer and send the exact item photo, or at most three similar in-stock options if the exact item is unavailable.')
