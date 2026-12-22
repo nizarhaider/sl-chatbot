@@ -1,0 +1,69 @@
+name: Deploy test voice agent
+
+on:
+  push:
+    branches: [test/isavra-staging]
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: Development branch to run on the isolated WhatsApp test account
+        required: true
+        default: test/isavra-staging
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: voice-agent-test
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    env:
+      SOURCE_BRANCH: ${{ inputs.source_branch || github.ref_name }}
+    steps:
+      - name: Validate development branch
+        run: |
+          git check-ref-format --branch "$SOURCE_BRANCH"
+          case "$SOURCE_BRANCH" in
+            main|release/*|archive/*|backup/*) echo "Production or archived branches cannot run on the test account." >&2; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.source_branch || github.ref_name }}
+          fetch-depth: 0
+
+      - name: Validate test runtime files
+        run: |
+          test -f app/cloud_test.py
+          git merge-base --is-ancestor d52e430 HEAD
+
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.SERENDIBAI_EC2_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          printf '%s\n' '13.207.194.210 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbPz7iUsRQYlcb36RgLnK71FWyZ+IIioep7eq8clRwj' >> ~/.ssh/known_hosts
+
+      - name: Deploy isolated test runtime
+        run: |
+          source_sha=$(git rev-parse HEAD)
+          cat > /tmp/test-branch.conf <<'EOF'
+          [Service]
+          WorkingDirectory=/opt/serendibai/voice-agent-test
+          ExecStart=
+          ExecStart=/opt/serendibai/voice-agent-test/.venv/bin/uvicorn app.cloud_test:app --host 127.0.0.1 --port 8108 --no-access-log
+          EOF
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo install -d -o ubuntu -g ubuntu /opt/serendibai/voice-agent-test'
+          rsync -az --delete --exclude=.env --exclude=.venv --exclude=.git \
+            -e "ssh -i $HOME/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15" \
+            ./ ubuntu@13.207.194.210:/opt/serendibai/voice-agent-test/
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cd /opt/serendibai/voice-agent-test && /usr/local/bin/uv sync --no-dev'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo install -d /etc/systemd/system/serendib-cloud-test.service.d && sudo tee /etc/systemd/system/serendib-cloud-test.service.d/branch.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart serendib-cloud-test.service' < /tmp/test-branch.conf
+          printf '%s\n' "$source_sha" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cat > /opt/serendibai/voice-agent-test/.deployed-commit'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; sudo systemctl status serendib-cloud-test.service --no-pager -l; exit 1'
