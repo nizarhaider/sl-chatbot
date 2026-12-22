@@ -1508,8 +1508,12 @@ def create_bridge_app():
                 phone = re.sub(r'\D', '', str(order.get('customer_phone') or caller_phone))
                 items = order.get('items') or []
                 payment_method = order.get('payment_method')
-                contact_line = re.search(r'^\s*[-•]?\s*Contact Number\s*:\s*([+\d() -]+)', previous, re.IGNORECASE | re.MULTILINE)
-                summary_phone = valid_order_phone(contact_line.group(1)) if contact_line else ''
+                contact_lines = re.findall(
+                    r'^[ \t]*[-•]?[ \t]*(?:Contact Number|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்)[ \t]*[:：][ \t]*([+\d() -]+)[ \t]*$',
+                    previous,
+                    re.IGNORECASE | re.MULTILINE,
+                )
+                summary_phone = next((number for line in contact_lines if (number := valid_order_phone(line))), '')
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
                 confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
                 methods = link.get('payment_methods')
