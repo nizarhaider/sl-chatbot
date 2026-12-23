@@ -300,15 +300,10 @@ async def webhook(request: Request):
                             response.raise_for_status()
                         result = response.json()
                         reply = result.get('reply', '').strip()
-                        logger.warning(
-                            'TEST_CHAT_DIAG stage=cloud_bridge_result reply_present=%s manual=%s cancel_only=%s',
-                            bool(reply), bool(result.get('manual_handover')), manual_cancel_only,
-                        )
                         if result.get('manual_handover'):
                             await asyncio.to_thread(set_test_chat_manual, link['id'], phone, True)
                         if reply:
                             sent = await whatsapp_api.send_text_message(phone, reply)
-                            logger.warning('TEST_CHAT_DIAG stage=cloud_text_delivery sent=%s', bool(sent))
                             if not sent:
                                 raise RuntimeError('Test reply could not be sent')
                             if sent:

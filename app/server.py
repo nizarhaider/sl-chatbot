@@ -1459,7 +1459,6 @@ def create_bridge_app():
                 if cancellation_requested:
                     action_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
                     cancellation = await tools.execute('cancel_order', {'order_reference': response.get('business_action_order_reference', '')}, action_context)
-                    logger.warning('TEST_CHAT_DIAG stage=cancel_action ok=%s code=%s', bool(cancellation.get('ok')), cancellation.get('code') or '')
                     response.update(media_request='none', product_photo='', product_photo_intent='single', product_photo_color='', product_photo_all_views=False, product_photo_view='any', knowledge_image='', order_confirmation=False)
                     if cancellation.get('ok'):
                         try:
@@ -1669,11 +1668,6 @@ def create_bridge_app():
                 re.IGNORECASE,
             ))
             chart_reply_needed = chart_text_requested and bool(chart_requested or knowledge_image)
-            logger.warning(
-                'TEST_CHAT_DIAG stage=chart_predicates chart_requested=%s knowledge_image=%s text_requested=%s reply_present=%s selected_count=%d mentioned_count=%d',
-                bool(chart_requested), bool(knowledge_image), chart_text_requested, bool(reply), len(selected),
-                len(products_mentioned(text, products)),
-            )
             chart_stock_candidates = []
             if chart_reply_needed:
                 candidate_names = products_mentioned(text, products) or products_mentioned(search_context, products)
@@ -1686,10 +1680,6 @@ def create_bridge_app():
                     candidates[0]['website_in_stock'] = None
                     candidates[0]['variant_stock'] = None
                 chart_stock_candidates = candidates
-                logger.warning(
-                    'TEST_CHAT_DIAG stage=stock_fallback needed=true candidates=%d fresh=%s reply_before=%s',
-                    len(candidates), bool(len(candidates) == 1 and candidates[0].get('stock_fresh')), bool(reply),
-                )
                 if not reply:
                     include_price = bool(re.search(r'\b(price|cost|how much|keeyada|ganan)\b', text, re.IGNORECASE))
                     reply = variant_stock_fallback(text, candidates, history, offer_order=False, include_price=include_price)
@@ -1704,7 +1694,6 @@ def create_bridge_app():
                     if not reply:
                         reply = 'I could not confirm current stock for the requested item.'
                     localize_reply = True
-                logger.warning('TEST_CHAT_DIAG stage=stock_fallback result_present=%s', bool(reply))
             reply_sent = False
             if has_image and not image_assessment['matches'] and not reply:
                 reply = 'I cannot confirm the exact catalogue item from this photo. Could you share the item name or a clearer picture?'
@@ -1744,7 +1733,6 @@ def create_bridge_app():
                         if await chat_is_manual(connection_id, recipient, secret):
                             return {'reply': '', 'transcription': transcription}
                         sent = await whatsapp_api.send_image_message(recipient, '', base64.b64decode(document['image']), document.get('image_type') or 'image/jpeg', connection_id)
-                        logger.warning('TEST_CHAT_DIAG stage=chart_media sent=%s', bool(sent))
                         if sent:
                             await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, '[Size chart image sent]', 'sent', 'chart-reply:' + message_id, message_id, source='linked_device')
                         else:
@@ -1855,10 +1843,6 @@ def create_bridge_app():
                 if not reply:
                     reply = 'I could not confirm current stock for the requested item.'
                 localize_reply = True
-            logger.warning(
-                'TEST_CHAT_DIAG stage=bridge_result chart_needed=%s reply_present=%s reply_sent=%s manual=%s',
-                chart_reply_needed, bool(reply), reply_sent, manual_handover,
-            )
             if reply and (localize_reply or isavra):
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
             elapsed_ms = (time.perf_counter() - started) * 1000
