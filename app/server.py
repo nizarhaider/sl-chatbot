@@ -1604,8 +1604,6 @@ def create_bridge_app():
             if not has_image and chart_requested and media_request != 'both':
                 photo_options = []
                 product_photo = ''
-                if not chart_unavailable:
-                    reply = ''
             if has_image and not image_assessment['matches'] and not reply:
                 reply = 'I cannot confirm the exact catalogue item from this photo. Could you share the item name or a clearer picture?'
                 localize_reply = True
