@@ -233,6 +233,25 @@ class CallContext:
     peer_jid: str = ""
 
 
+def matching_cancel_orders(rows, reference):
+    if not reference:
+        return rows
+    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
+    reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
+
+    def matches_item(item):
+        item_text = " ".join(str(item.get(field, "")) for field in ("name", "details", "size", "color", "colour")).casefold()
+        item_terms = set(re.findall(r"[a-z0-9]+", item_text))
+        return reference.casefold() in item_text or bool(reference_terms and reference_terms.issubset(item_terms))
+
+    return [
+        row for row in rows
+        if str(row["id"]) == reference
+        or row["call_id"] == reference
+        or any(matches_item(item) for item in row["items"] or [])
+    ]
+
+
 VOICE_TOOLS = [
     FunctionSchema(
         "search_knowledge",
@@ -1006,6 +1025,8 @@ class DatabaseTools:
     async def voice_chat_history(self, context):
         if not context.customer_id:
             return None
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and not context.connection_id:
+            return None
         if context.connection_id:
             peer = context.peer_jid.split("@", 1)[0]
             if not re.fullmatch(r"\d{6,20}@(lid|s\.whatsapp\.net)", context.peer_jid):
@@ -1016,13 +1037,20 @@ class DatabaseTools:
                 return None
         def load():
             with connection() as db:
+                session_filter = ''
+                params = (context.customer_id, context.connection_id or None, [peer] if context.connection_id else [peer, "+" + peer])
+                if os.environ.get("CLOUD_TEST_MODE") == "1" and context.connection_id:
+                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
+                        where connection_id=%s and contact_phone=%s),now())'''
+                    params = (*params, context.connection_id, peer)
                 return db.execute(
-                    """select direction,left(body,1000) as body from portal_messages
+                    f"""select direction,left(body,1000) as body from portal_messages
                        where customer_id=%s and connection_id is not distinct from %s
                        and contact_phone=any(%s) and direction in ('inbound','outbound')
                        and status in ('received','sent') and created_at>now()-interval '2 days'
+                       {session_filter}
                        order by created_at desc,id desc limit 12""",
-                    (context.customer_id, context.connection_id or None, [peer] if context.connection_id else [peer, "+" + peer]),
+                    params,
                 ).fetchall()
         try:
             return list(reversed(await asyncio.to_thread(load)))
@@ -1033,13 +1061,19 @@ class DatabaseTools:
     async def message_history(self, connection_id, phone, exclude_message_id):
         def load():
             with connection() as db:
+                session_filter = ''
+                params = (connection_id, phone, exclude_message_id)
+                if os.environ.get('CLOUD_TEST_MODE') == '1':
+                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
+                        where connection_id=%s and contact_phone=%s),now())'''
+                    params = (connection_id, phone, exclude_message_id, connection_id, phone)
                 rows = db.execute(
-                    """select direction,body,provider_message_id from portal_messages
+                    f"""select direction,body,provider_message_id from portal_messages
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
-                         and created_at>now()-interval '2 days'
+                         and created_at>now()-interval '2 days' {session_filter}
                        order by created_at desc,id desc limit 15""",
-                    (connection_id, phone, exclude_message_id),
+                    params,
                 ).fetchall()
                 return [
                     {"role": "user" if row["direction"] == "inbound" else "model", "text": row["body"], "photo_reply": str(row["provider_message_id"] or "").startswith("image-reply:")}
@@ -1265,6 +1299,23 @@ class DatabaseTools:
                         await asyncio.gather(*(self.live_product_stock(website, product) for product in fallback_products if product.get("website_id")))
             else:
                 result = await asyncio.to_thread(self._execute, name, arguments, context, config)
+            if name == "create_order" and os.environ.get("CLOUD_TEST_MODE") == "1" and result.get("order", {}).get("created"):
+                try:
+                    def configured_test_recipients():
+                        with connection() as db:
+                            return db.execute(
+                                "select whatsapp_numbers from portal_notification_settings where customer_id=%s and order_enabled",
+                                (context.customer_id,),
+                            ).fetchone()
+                    recipients = await asyncio.to_thread(configured_test_recipients)
+                    tester = normalize_phone_number(test_reply_recipient.get())
+                    configured = {normalize_phone_number(value) for value in (recipients or {}).get("whatsapp_numbers", [])}
+                    if tester and tester in configured:
+                        sent = await whatsapp_api.send_text_message(tester, f"[TEST ORDER] Order {result['order']['id']} was recorded in the test account.")
+                        if not sent:
+                            logger.warning("Test order alert delivery failed")
+                except (psycopg.Error, httpx.HTTPError, OSError, TypeError, ValueError, RuntimeError) as error:
+                    logger.warning("Test order alert failed: %s", type(error).__name__)
             if name == "search_knowledge" and not result.get("results"):
                 website = await self.website_url(context.customer_id)
                 if website:
@@ -1586,37 +1637,22 @@ class DatabaseTools:
                 )
                 return {"ok": True, "appointment": row}
             if name == "cancel_order":
+                if os.environ.get("CLOUD_TEST_MODE") == "1" and not context.connection_id:
+                    return {"ok": False, "code": "test_connection_missing"}
                 phone = valid_order_phone(context.caller_phone)
                 if not phone:
                     return {"ok": False, "code": "order_phone_missing"}
                 phone_digits = re.sub(r"\D", "", phone)
                 reference = str(arguments.get("order_reference", "")).strip()[:200]
+                params = (customer_id, phone_digits)
                 rows = db.execute(
                     """select id,call_id,customer_name,customer_phone,items,status,created_at
                        from portal_orders where customer_id=%s
                        and regexp_replace(customer_phone,'[^0-9]','','g')=%s
                        and status in ('placed','processing') order by created_at desc limit 20""",
-                    (customer_id, phone_digits),
+                    params,
                 ).fetchall()
-                if reference:
-                    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
-                    reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
-
-                    def matches_item(item):
-                        item_text = " ".join(str(item.get(field, "")) for field in ("name", "details", "size", "color", "colour")).casefold()
-                        item_terms = set(re.findall(r"[a-z0-9]+", item_text))
-                        return reference.casefold() in item_text or bool(reference_terms and reference_terms.issubset(item_terms))
-
-                    matches = [
-                        row for row in rows
-                        if str(row["id"]) == reference
-                        or row["call_id"] == reference
-                        or any(matches_item(item) for item in row["items"] or [])
-                    ]
-                    if not matches:
-                        return {"ok": False, "code": "order_not_found"}
-                else:
-                    matches = rows
+                matches = matching_cancel_orders(rows, reference)
                 if not matches:
                     return {"ok": False, "code": "order_not_found"}
                 if len(matches) > 1:

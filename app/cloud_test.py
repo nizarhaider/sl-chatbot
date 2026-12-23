@@ -49,6 +49,71 @@ def check_marker():
         raise RuntimeError('Cloud test database marker is missing or invalid')
 
 
+def configured_test_connection():
+    with connection() as db:
+        links = db.execute('''select l.id::text from portal_test_config t
+            join portal_whatsapp_links l on l.id=t.connection_id
+            join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
+            where l.enabled and l.message_replies_enabled and a.status<>'archived' ''').fetchall()
+        if len(links) != 1:
+            raise RuntimeError('Exactly one enabled test connection is required')
+        return links[0]['id']
+
+
+def initialize_test_chat_state(phones):
+    with connection() as db:
+        db.execute('''create table if not exists portal_test_chat_state (
+            connection_id uuid not null,
+            contact_phone text not null,
+            session_started_at timestamptz not null default now(),
+            manual boolean not null default false,
+            updated_at timestamptz not null default now(),
+            last_reset_at timestamptz,
+            primary key (connection_id, contact_phone)
+        )''')
+    connection_id = configured_test_connection()
+    with connection() as db:
+        if phones is not None:
+            for phone in sorted(phones):
+                db.execute('''insert into portal_test_chat_state(connection_id,contact_phone)
+                    values(%s,%s) on conflict(connection_id,contact_phone) do nothing''', (connection_id, phone))
+        return connection_id
+
+
+def test_chat_state(connection_id, phone):
+    with connection() as db:
+        row = db.execute('''select manual from portal_test_chat_state
+            where connection_id=%s and contact_phone=%s''', (connection_id, phone)).fetchone()
+    return True if not row else bool(row['manual'])
+
+
+def reset_test_chat(connection_id, phone):
+    with connection() as db:
+        row = db.execute('''insert into portal_test_chat_state(connection_id,contact_phone,session_started_at,manual,updated_at)
+            values(%s,%s,now(),false,now())
+            on conflict(connection_id,contact_phone) do update set
+                session_started_at=now(),manual=false,updated_at=now(),last_reset_at=now()
+            where portal_test_chat_state.last_reset_at is null
+                or portal_test_chat_state.last_reset_at < now()-interval '2 seconds'
+            returning session_started_at''', (connection_id, phone)).fetchone()
+    return row['session_started_at'].isoformat() if row else None
+
+
+def resume_test_chat(connection_id, phone):
+    with connection() as db:
+        row = db.execute('''update portal_test_chat_state set manual=false,updated_at=now()
+            where connection_id=%s and contact_phone=%s returning session_started_at''', (connection_id, phone)).fetchone()
+    return row['session_started_at'].isoformat() if row else None
+
+
+def set_test_chat_manual(connection_id, phone, manual):
+    with connection() as db:
+        db.execute('''insert into portal_test_chat_state(connection_id,contact_phone,manual,updated_at)
+            values(%s,%s,%s,now())
+            on conflict(connection_id,contact_phone) do update set manual=excluded.manual,updated_at=now()''',
+            (connection_id, phone, manual))
+
+
 def mark_interrupted():
     with connection() as db:
         db.execute("update portal_test_events set status='interrupted' where status='processing'")
@@ -58,6 +123,7 @@ def mark_interrupted():
 async def lifespan(app):
     app.state.allowed = settings()
     await asyncio.to_thread(check_marker)
+    await asyncio.to_thread(initialize_test_chat_state, app.state.allowed)
     await asyncio.to_thread(mark_interrupted)
     app.state.bridge = create_bridge_app()
     app.state.locks = {}
@@ -66,6 +132,68 @@ async def lifespan(app):
 
 
 app = FastAPI(lifespan=lifespan)
+
+
+@app.post('/test/reset-session')
+async def reset_session(request: Request):
+    expected = 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']
+    if not hmac.compare_digest(request.headers.get('authorization', ''), expected):
+        raise HTTPException(401)
+    await asyncio.to_thread(check_marker)
+    if request.app.state.allowed is None:
+        raise HTTPException(403, 'A fixed test sender allowlist is required')
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 512:
+            raise HTTPException(413, 'Request too large')
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        raise HTTPException(400, 'Invalid request') from None
+    phone = data.get('phone') if isinstance(data, dict) else None
+    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or phone not in request.app.state.allowed:
+        raise HTTPException(403, 'Sender is not allowlisted')
+    lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
+    async with lock:
+        connection_id = await asyncio.to_thread(configured_test_connection)
+        started_at = await asyncio.to_thread(reset_test_chat, connection_id, phone)
+        if not started_at:
+            raise HTTPException(429, 'Reset rate limit exceeded')
+        if await asyncio.to_thread(test_chat_state, connection_id, phone):
+            raise HTTPException(500, 'Test chat reset did not clear Manual state')
+    return {'ok': True, 'manual': False, 'session_started_at': started_at}
+
+
+@app.post('/test/resume-session')
+async def resume_session(request: Request):
+    expected = 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']
+    if not hmac.compare_digest(request.headers.get('authorization', ''), expected):
+        raise HTTPException(401)
+    await asyncio.to_thread(check_marker)
+    if request.app.state.allowed is None:
+        raise HTTPException(403, 'A fixed test sender allowlist is required')
+    body = bytearray()
+    async for chunk in request.stream():
+        if len(body) + len(chunk) > 512:
+            raise HTTPException(413, 'Request too large')
+        body.extend(chunk)
+    try:
+        data = json.loads(body)
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        raise HTTPException(400, 'Invalid request') from None
+    phone = data.get('phone') if isinstance(data, dict) else None
+    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or phone not in request.app.state.allowed:
+        raise HTTPException(403, 'Sender is not allowlisted')
+    lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
+    async with lock:
+        connection_id = await asyncio.to_thread(configured_test_connection)
+        started_at = await asyncio.to_thread(resume_test_chat, connection_id, phone)
+        if not started_at:
+            raise HTTPException(403, 'Test chat state is unavailable')
+        if await asyncio.to_thread(test_chat_state, connection_id, phone):
+            raise HTTPException(500, 'Test chat resume did not clear Manual state')
+    return {'ok': True, 'manual': False, 'session_started_at': started_at}
 
 
 @app.get('/webhook')
@@ -99,12 +227,14 @@ async def media_bytes(media_id):
 
 def reserve_message(phone, message_id, text):
     with connection() as db:
-        link = db.execute('''select l.id::text,l.customer_id::text,l.agent_id::text from portal_test_config t
+        links = db.execute('''select l.id::text,l.customer_id::text,l.agent_id::text from portal_test_config t
             join portal_whatsapp_links l on l.id=t.connection_id
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
-            where l.enabled and l.message_replies_enabled and a.status<>'archived' limit 1''').fetchone()
-        if not link:
+            where l.enabled and l.message_replies_enabled and a.status<>'archived' ''').fetchall()
+        if len(links) != 1:
+            logger.error('Test inbound requires exactly one enabled test connection')
             return None
+        link = links[0]
         event = db.execute("insert into portal_test_events(provider_message_id,status) values(%s,'processing') on conflict(provider_message_id) do update set status='processing' where portal_test_events.status='retryable' returning provider_message_id", (message_id,)).fetchone()
         if not event:
             logger.warning('Test message already recorded; inspect its status before any retry')
@@ -151,19 +281,27 @@ async def webhook(request: Request):
                     link = await asyncio.to_thread(reserve_message, phone, message_id, text)
                     if not link:
                         continue
+                    manual_cancel_only = await asyncio.to_thread(test_chat_state, link['id'], phone)
+                    if manual_cancel_only and kind != 'text':
+                        await asyncio.to_thread(mark_event, message_id, 'completed')
+                        continue
                     recipient_token = test_reply_recipient.set(phone)
                     delivery_state = {'attempted': False}
                     delivery_token = test_delivery_state.set(delivery_state)
                     try:
                         recipient = phone + '@s.whatsapp.net'
                         payload = {'connection': link['id'], 'peer': phone, 'recipient': recipient, 'sender_phone': phone,
-                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false'}
+                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false',
+                            'manual_cancel_only': manual_cancel_only}
                         if image:
                             payload['image'] = base64.b64encode(image).decode()
                         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=request.app.state.bridge), base_url='http://test') as client:
                             response = await client.post('/message', json=payload, headers={'Authorization': 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']}, timeout=150)
                             response.raise_for_status()
-                        reply = response.json().get('reply', '').strip()
+                        result = response.json()
+                        reply = result.get('reply', '').strip()
+                        if result.get('manual_handover'):
+                            await asyncio.to_thread(set_test_chat_manual, link['id'], phone, True)
                         if reply:
                             sent = await whatsapp_api.send_text_message(phone, reply)
                             if not sent:

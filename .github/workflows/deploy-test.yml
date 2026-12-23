@@ -23,6 +23,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       SOURCE_BRANCH: ${{ inputs.source_branch || github.ref_name }}
+    environment: isavra-test
     steps:
       - name: Validate development branch
         run: |
@@ -52,18 +53,181 @@ jobs:
 
       - name: Deploy isolated test runtime
         run: |
-          source_sha=$(git rev-parse HEAD)
-          cat > /tmp/test-branch.conf <<'EOF'
-          [Service]
-          WorkingDirectory=/opt/serendibai/voice-agent-test
-          ExecStart=
-          ExecStart=/opt/serendibai/voice-agent-test/.venv/bin/uvicorn app.cloud_test:app --host 127.0.0.1 --port 8108 --no-access-log
-          EOF
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo install -d -o ubuntu -g ubuntu /opt/serendibai/voice-agent-test'
           rsync -az --delete --exclude=.env --exclude=.venv --exclude=.git \
             -e "ssh -i $HOME/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15" \
             ./ ubuntu@13.207.194.210:/opt/serendibai/voice-agent-test/
-          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cd /opt/serendibai/voice-agent-test && /usr/local/bin/uv sync --no-dev'
-          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo install -d /etc/systemd/system/serendib-cloud-test.service.d && sudo tee /etc/systemd/system/serendib-cloud-test.service.d/branch.conf >/dev/null && sudo systemctl daemon-reload && sudo systemctl restart serendib-cloud-test.service' < /tmp/test-branch.conf
-          printf '%s\n' "$source_sha" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cat > /opt/serendibai/voice-agent-test/.deployed-commit'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cd /opt/serendibai/voice-agent-test && /usr/local/bin/uv sync --no-dev && sudo install -D -m 644 linked-device/serendib-cloud-test-branch.conf /etc/systemd/system/serendib-cloud-test.service.d/branch.conf && sudo systemctl daemon-reload && sudo systemctl restart serendib-cloud-test.service'
+          printf '%s\n' "$GITHUB_SHA" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cat > /opt/serendibai/voice-agent-test/.deployed-commit'
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; sudo systemctl status serendib-cloud-test.service --no-pager -l; exit 1'
+
+      - name: Set isolated tester allowlist
+        env:
+          TEST_ALLOWED_PHONES: ${{ secrets.CLOUD_TEST_ALLOWED_PHONES }}
+        run: |
+          test -n "$TEST_ALLOWED_PHONES"
+          cat > /tmp/update-cloud-test-env.py <<'PY'
+          import os
+          import re
+          import sys
+          import tempfile
+
+          allowed = sys.stdin.read().strip()
+          if not re.fullmatch(r'\d{10,15}', allowed):
+              sys.exit(1)
+          path = '/etc/serendibai/cloud-test.env'
+          fd, temporary = tempfile.mkstemp(dir='/etc/serendibai')
+          with os.fdopen(fd, 'w', encoding='utf-8') as target, open(path, encoding='utf-8') as source:
+              for line in source:
+                  if line.startswith(('CLOUD_TEST_ALLOW_ANY=', 'CLOUD_TEST_ALLOWED_PHONES=')):
+                      continue
+                  target.write(line)
+              target.write('CLOUD_TEST_ALLOW_ANY=0\n')
+              target.write(f'CLOUD_TEST_ALLOWED_PHONES={allowed}\n')
+          os.chmod(temporary, 0o600)
+          os.replace(temporary, path)
+          PY
+          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/update-cloud-test-env.py ubuntu@13.207.194.210:/tmp/update-cloud-test-env.py
+          printf '%s' "$TEST_ALLOWED_PHONES" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/update-cloud-test-env.py; result=$?; sudo -n rm -f /tmp/update-cloud-test-env.py; exit "$result"'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n systemctl restart serendib-cloud-test.service && for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; exit 1'
+
+      - name: Check test runtime binding without exposing configuration
+        run: |
+          cat > /tmp/cloud-test-diagnostic.py <<'PY'
+          import hmac
+          import sys
+          from urllib.parse import urlparse
+
+          import psycopg
+
+          allowed_keys = {
+              'DATABASE_URL',
+              'CLOUD_TEST_ALLOWED_PHONES',
+              'CLOUD_TEST_ALLOW_ANY',
+              'CLOUD_TEST_ENV_TOKEN',
+              'PHONE_NUMBER_ID',
+          }
+          values = {}
+          for line in sys.stdin:
+              key, separator, value = line.partition('=')
+              if separator and key in allowed_keys:
+                  value = value.strip()
+                  if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+                      value = value[1:-1]
+                  values[key] = value
+
+          phone_matches = values.get('PHONE_NUMBER_ID') == '912218691985795'
+          allow_any = values.get('CLOUD_TEST_ALLOW_ANY') == '1'
+          allowed_phone_count = sum(bool(item.strip()) for item in values.get('CLOUD_TEST_ALLOWED_PHONES', '').split(','))
+          expected_endpoint = 'ep-green-rice-bebwqiqx'
+          db_branch_matches = False
+          try:
+              host = (urlparse(values.get('DATABASE_URL', '')).hostname or '').lower()
+              db_branch_matches = host == f'{expected_endpoint}.c-9.us-east-2.aws.neon.tech' or host == f'{expected_endpoint}-pooler.c-9.us-east-2.aws.neon.tech'
+          except ValueError:
+              pass
+
+          db_marker_matches = False
+          if values.get('DATABASE_URL') and values.get('CLOUD_TEST_ENV_TOKEN'):
+              try:
+                  with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on') as db, db.cursor() as cursor:
+                      cursor.execute('select token from portal_test_environment limit 1')
+                      row = cursor.fetchone()
+                  db_marker_matches = bool(row and hmac.compare_digest(row[0], values['CLOUD_TEST_ENV_TOKEN']))
+              except psycopg.Error:
+                  db_marker_matches = False
+
+          print(f'PHONE_NUMBER_ID_MATCH={str(phone_matches).lower()}')
+          print(f'ALLOW_ANY={str(allow_any).lower()}')
+          print(f'ALLOWED_PHONE_COUNT={allowed_phone_count}')
+          print(f'TEST_DB_BRANCH_MATCH={str(db_branch_matches).lower()}')
+          print(f'TEST_DB_MARKER_MATCH={str(db_marker_matches).lower()}')
+          if not (phone_matches and not allow_any and allowed_phone_count > 0 and db_branch_matches and db_marker_matches):
+              sys.exit(1)
+          PY
+          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-diagnostic.py ubuntu@13.207.194.210:/tmp/cloud-test-diagnostic.py
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'set -o pipefail; sudo -n grep -E "^(DATABASE_URL|CLOUD_TEST_ALLOWED_PHONES|CLOUD_TEST_ALLOW_ANY|CLOUD_TEST_ENV_TOKEN|PHONE_NUMBER_ID)=" /etc/serendibai/cloud-test.env | sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-diagnostic.py; result=$?; sudo -n rm -f /tmp/cloud-test-diagnostic.py; exit "$result"'
+
+      - name: Apply CX schema to the verified test database
+        run: |
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /opt/serendibai/voice-agent-test/apply_cx_test_schema.py'
+
+      - name: Verify test session controls without sending WhatsApp messages
+        run: |
+          cat > /tmp/cloud-test-session-check.py <<'PY'
+          import json
+          import subprocess
+          import urllib.request
+
+          import psycopg
+          from psycopg.rows import dict_row
+
+          required = {'CLOUD_TEST_ALLOWED_PHONES', 'LINKED_BRIDGE_SECRET', 'DATABASE_URL'}
+          values = {}
+          with open('/etc/serendibai/cloud-test.env', encoding='utf-8') as source:
+              for line in source:
+                  key, separator, value = line.strip().partition('=')
+                  if separator and key in required:
+                      values[key] = value.strip('"\'')
+          phone = values['CLOUD_TEST_ALLOWED_PHONES'].split(',')[0].strip()
+          secret = values['LINKED_BRIDGE_SECRET']
+          unit = subprocess.check_output(
+              ['systemctl', 'show', 'serendib-cloud-test.service', '-p', 'ExecStart', '--value'], text=True
+          )
+          if '--workers 1' not in unit:
+              raise SystemExit('Test service must use one worker')
+
+          def call(path):
+              request = urllib.request.Request(
+                  'http://127.0.0.1:8108/test/' + path,
+                  data=json.dumps({'phone': phone}).encode(),
+                  headers={'Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json'},
+                  method='POST',
+              )
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  return json.load(response)
+
+          def state_counts():
+              with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on', row_factory=dict_row) as db:
+                  rows = db.execute('''select s.manual as manual,
+                          (select count(*) from portal_messages m where m.connection_id=l.id and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s) as messages_total,
+                          (select count(*) from portal_messages m where m.connection_id=l.id and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s and m.created_at>=s.session_started_at) as messages_visible,
+                          (select count(*) from portal_orders o where o.customer_id=l.customer_id and regexp_replace(o.customer_phone,'[^0-9]','','g')=%s) as orders_total,
+                          (select count(*) from portal_orders o where o.customer_id=l.customer_id and regexp_replace(o.customer_phone,'[^0-9]','','g')=%s and o.created_at>=s.session_started_at) as orders_visible
+                      from portal_test_config t
+                      join portal_whatsapp_links l on l.id=t.connection_id
+                      join portal_test_chat_state s on s.connection_id=l.id and s.contact_phone=%s
+                      where l.enabled and l.message_replies_enabled''', (phone, phone, phone, phone, phone)).fetchall()
+              if len(rows) != 1:
+                  raise SystemExit('Test state is missing or ambiguous')
+              return rows[0]
+
+          before = state_counts()
+          reset = call('reset-session')
+          resumed = call('resume-session')
+          if not reset.get('ok') or reset.get('manual') or not resumed.get('ok') or resumed.get('manual'):
+              raise SystemExit('Test reset/resume returned invalid state')
+          if reset.get('session_started_at') != resumed.get('session_started_at'):
+              raise SystemExit('Resume changed the session epoch')
+
+          try:
+              after = state_counts()
+          except Exception:
+              raise SystemExit('Test database state check failed') from None
+          if before['messages_total'] != after['messages_total'] or before['orders_total'] != after['orders_total']:
+              raise SystemExit('Reset changed stored test messages or orders')
+          if after['manual'] or after['messages_visible'] or after['orders_visible']:
+              raise SystemExit('Prior messages or orders remain visible in the reset session')
+          print('TEST_SINGLE_WORKER=true')
+          print('TEST_SESSION_RESET_AND_RESUME=true')
+          print('TEST_SESSION_EPOCH_PRESERVED=true')
+          print('TEST_MANUAL_OFF=true')
+          print('TEST_PRIOR_MESSAGES_AND_ORDERS_PRESERVED=true')
+          print('TEST_PRIOR_MESSAGES_AND_ORDERS_EXCLUDED=true')
+          print(f'TEST_STORED_MESSAGE_ROWS={after["messages_total"]}')
+          print(f'TEST_STORED_ORDER_ROWS={after["orders_total"]}')
+          print(f'TEST_CURRENT_SESSION_MESSAGE_ROWS={after["messages_visible"]}')
+          print(f'TEST_CURRENT_SESSION_ORDER_ROWS={after["orders_visible"]}')
+          PY
+          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-session-check.py ubuntu@13.207.194.210:/tmp/cloud-test-session-check.py
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-session-check.py; result=$?; sudo -n rm -f /tmp/cloud-test-session-check.py; exit "$result"'

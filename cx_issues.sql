@@ -33,6 +33,8 @@ create table if not exists portal_cx_issue_proposals (
   report_date date,
   validation_evidence text not null default '',
   validation_result text not null default '',
+  validation_ref text not null default '',
+  release_version text not null default '',
   report_status text not null default 'pending' check(report_status in ('pending','sent','failed')),
   report_ref text,
   created_at timestamptz not null default now(),
@@ -40,6 +42,14 @@ create table if not exists portal_cx_issue_proposals (
   check(status not in ('claimed','fixed') or claimed_at is not null),
   check(status <> 'fixed' or fixed_at is not null)
 );
+alter table portal_cx_issue_proposals add column if not exists validation_ref text not null default '';
+alter table portal_cx_issue_proposals add column if not exists release_version text not null default '';
+do $$ begin
+  if not exists(select 1 from pg_constraint where conname='portal_cx_issue_proposals_verified_fix') then
+    alter table portal_cx_issue_proposals add constraint portal_cx_issue_proposals_verified_fix
+      check(status <> 'fixed' or (fixed_at is not null and validation_result='passed' and btrim(validation_evidence)<>'' and btrim(validation_ref)<>'' and btrim(release_version)<>'')) not valid;
+  end if;
+end $$;
 create table if not exists portal_cx_daily_reports (
   report_date date primary key,
   status text not null default 'pending' check(status in ('pending','sent','failed')),
