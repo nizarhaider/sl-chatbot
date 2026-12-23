@@ -159,6 +159,22 @@ jobs:
               with urllib.request.urlopen(request, timeout=10) as response:
                   return json.load(response)
 
+          def state_counts():
+              with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on', row_factory=dict_row) as db:
+                  rows = db.execute('''select s.manual as manual,
+                          (select count(*) from portal_messages m where m.connection_id=l.id and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s) as messages_total,
+                          (select count(*) from portal_messages m where m.connection_id=l.id and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s and m.created_at>=s.session_started_at) as messages_visible,
+                          (select count(*) from portal_orders o where o.customer_id=l.customer_id and regexp_replace(o.customer_phone,'[^0-9]','','g')=%s) as orders_total,
+                          (select count(*) from portal_orders o where o.customer_id=l.customer_id and regexp_replace(o.customer_phone,'[^0-9]','','g')=%s and o.created_at>=s.session_started_at) as orders_visible
+                      from portal_test_config t
+                      join portal_whatsapp_links l on l.id=t.connection_id
+                      join portal_test_chat_state s on s.connection_id=l.id and s.contact_phone=%s
+                      where l.enabled and l.message_replies_enabled''', (phone, phone, phone, phone, phone)).fetchall()
+              if len(rows) != 1:
+                  raise SystemExit('Test state is missing or ambiguous')
+              return rows[0]
+
+          before = state_counts()
           reset = call('reset-session')
           resumed = call('resume-session')
           if not reset.get('ok') or reset.get('manual') or not resumed.get('ok') or resumed.get('manual'):
@@ -167,18 +183,19 @@ jobs:
               raise SystemExit('Resume changed the session epoch')
 
           try:
-              with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on', row_factory=dict_row) as db:
-                  rows = db.execute('''select s.manual from portal_test_chat_state s
-                      join portal_test_config t on t.connection_id=s.connection_id
-                      where s.contact_phone=%s''', (phone,)).fetchall()
+              after = state_counts()
           except Exception:
               raise SystemExit('Test database state check failed') from None
-          if len(rows) != 1 or rows[0]['manual']:
-              raise SystemExit('Test state is missing or Manual is enabled')
+          if before['messages_total'] != after['messages_total'] or before['orders_total'] != after['orders_total']:
+              raise SystemExit('Reset changed stored test messages or orders')
+          if after['manual'] or after['messages_visible'] or after['orders_visible']:
+              raise SystemExit('Prior messages or orders remain visible in the reset session')
           print('TEST_SINGLE_WORKER=true')
           print('TEST_SESSION_RESET_AND_RESUME=true')
           print('TEST_SESSION_EPOCH_PRESERVED=true')
           print('TEST_MANUAL_OFF=true')
+          print('TEST_PRIOR_MESSAGES_AND_ORDERS_PRESERVED=true')
+          print('TEST_PRIOR_MESSAGES_AND_ORDERS_EXCLUDED=true')
           PY
           scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-session-check.py ubuntu@13.207.194.210:/tmp/cloud-test-session-check.py
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-session-check.py; result=$?; sudo -n rm -f /tmp/cloud-test-session-check.py; exit "$result"'
