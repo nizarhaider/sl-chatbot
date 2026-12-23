@@ -1667,7 +1667,9 @@ def create_bridge_app():
                 text,
                 re.IGNORECASE,
             ))
-            if chart_requested and chart_text_requested and not reply:
+            chart_reply_needed = chart_text_requested and bool(chart_requested or knowledge_image)
+            chart_stock_candidates = []
+            if chart_reply_needed:
                 candidate_names = products_mentioned(text, products) or products_mentioned(search_context, products)
                 candidates = [product for product in products if product.get('name') in candidate_names]
                 candidates = candidates or selected
@@ -1677,19 +1679,22 @@ def create_bridge_app():
                 elif len(candidates) == 1 and not candidates[0].get('stock_fresh'):
                     candidates[0]['website_in_stock'] = None
                     candidates[0]['variant_stock'] = None
-                include_price = bool(re.search(r'\b(price|cost|how much|keeyada|ganan)\b', text, re.IGNORECASE))
-                reply = variant_stock_fallback(text, candidates, history, offer_order=False, include_price=include_price)
-                if not reply and len(candidates) == 1:
-                    product = candidates[0]
-                    size = re.search(r'\b(?:uk\s*)?\d{1,2}\b', text, re.IGNORECASE)
-                    if size:
-                        reply = f"I sent the size chart, but I could not confirm {size.group().upper()} availability for {product['name']} from current stock data."
-                    elif isinstance(product.get('website_in_stock'), bool):
-                        status = 'in stock' if product['website_in_stock'] else 'out of stock'
-                        reply = f"{product['name']} is currently {status}."
+                chart_stock_candidates = candidates
                 if not reply:
-                    reply = 'I sent the size chart, but I could not confirm current stock for the requested item.'
-                localize_reply = True
+                    include_price = bool(re.search(r'\b(price|cost|how much|keeyada|ganan)\b', text, re.IGNORECASE))
+                    reply = variant_stock_fallback(text, candidates, history, offer_order=False, include_price=include_price)
+                    if not reply and len(candidates) == 1:
+                        product = candidates[0]
+                        size = re.search(r'\b(?:uk\s*)?\d{1,2}\b', text, re.IGNORECASE)
+                        if size:
+                            reply = f"I could not confirm {size.group().upper()} availability for {product['name']} from current stock data."
+                        elif isinstance(product.get('website_in_stock'), bool):
+                            status = 'in stock' if product['website_in_stock'] else 'out of stock'
+                            reply = f"{product['name']} is currently {status}."
+                    if not reply:
+                        reply = 'I could not confirm current stock for the requested item.'
+                    localize_reply = True
+            reply_sent = False
             if has_image and not image_assessment['matches'] and not reply:
                 reply = 'I cannot confirm the exact catalogue item from this photo. Could you share the item name or a clearer picture?'
                 localize_reply = True
@@ -1748,6 +1753,7 @@ def create_bridge_app():
                         if not await whatsapp_api.send_linked_text(connection_id, recipient, reply):
                             return {'reply': reply, 'transcription': transcription}
                         await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, reply, 'sent', 'photo-preface:' + message_id, message_id, source='linked_device')
+                        reply_sent = True
                         reply = ''
                     single_photo_reply = has_image and len(photo_options) == 1 and bool(reply)
                     for name in photo_options:
@@ -1780,6 +1786,7 @@ def create_bridge_app():
                         localize_reply = True
                     elif single_photo_reply:
                         await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, reply, 'sent', 'image-reply:' + message_id, message_id, source='linked_device')
+                        reply_sent = True
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     logger.exception('Similar product photo delivery failed')
@@ -1810,6 +1817,7 @@ def create_bridge_app():
                         image_args['exclude_urls'] = [url.strip() for previous in previous_photos for urls in [re.search(r'image URLs: ([^\]]+)', previous)] if urls for url in urls.group(1).split(',') if url.strip()]
                     if reply:
                         image_args['caption'] = reply
+                    caption_sent = bool(reply)
                     sent = await tools.send_product_image(image_args, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
                     if not sent['ok']:
                         reply = ''
@@ -1825,9 +1833,16 @@ def create_bridge_app():
                     else:
                         sent_product_id = image_args.get('product_id') or ''
                         await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, f"[Product photo sent; product id: {sent_product_id}; product: {product_photo}; image URLs: {', '.join(sent.get('image_urls', []))}]", 'sent', 'product-photo:' + message_id, message_id, source='linked_device')
+                        reply_sent = caption_sent
                         reply = ''
                 except (httpx.HTTPError, ValueError):
                     return {'reply': '', 'transcription': transcription}
+            if chart_reply_needed and not reply and not reply_sent:
+                include_price = bool(re.search(r'\b(price|cost|how much|keeyada|ganan)\b', text, re.IGNORECASE))
+                reply = variant_stock_fallback(text, chart_stock_candidates, history, offer_order=False, include_price=include_price)
+                if not reply:
+                    reply = 'I could not confirm current stock for the requested item.'
+                localize_reply = True
             if reply and (localize_reply or isavra):
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
             elapsed_ms = (time.perf_counter() - started) * 1000
