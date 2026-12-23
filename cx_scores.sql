@@ -13,3 +13,5 @@ create table if not exists portal_cx_score_runs (
   started_at timestamptz not null default now(), finished_at timestamptz, scored integer not null default 0,
   skipped integer not null default 0, error text
 );
+create index if not exists portal_cx_scores_recent on portal_cx_scores(conversation_ended_at desc,id);
+create index if not exists portal_cx_scores_workspace_recent on portal_cx_scores(customer_id,conversation_ended_at desc,id);
