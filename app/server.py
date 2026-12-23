@@ -78,6 +78,15 @@ def is_size_chart_request(text):
     return bool(re.search(r'\b(?:size|sizing|measurement|measurements|body measurement)?\s*(?:chart|guide)\b', text, re.IGNORECASE))
 
 
+def is_size_chart_only_request(text):
+    remaining = re.sub(r'\b(?:size|sizing|measurement|measurements|body measurement)?\s*(?:chart|guide)\b', '', text, flags=re.IGNORECASE)
+    return is_size_chart_request(text) and not re.search(
+        r'\b(?:stock|available|availability|in stock|out of stock|fit|fitting|bust|waist|hip|price|cost|how much|fabric|material|colour|color|order)\b|\buk\s*\d{1,2}\b',
+        remaining,
+        re.IGNORECASE,
+    )
+
+
 def photo_type_compatible(garment_type, image):
     conflicts = {
         'jumpsuit': r'\b(?:dress|skirt|trousers?|pants|shorts|blazer|shirt|top)\b',
@@ -1267,7 +1276,7 @@ def create_bridge_app():
             link['tools'] = [tool for tool in link.get('tools', []) if tool in allowed]
             link['portal_tools'] = [tool for tool in link.get('portal_tools', []) if tool in allowed]
         isavra = link.get('company_name', '').casefold().startswith('isavra')
-        if isavra and is_size_chart_request(text):
+        if isavra and is_size_chart_only_request(text):
             result = await send_isavra_size_chart(request.app.state.chat_client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text)
             return {**result, 'transcription': transcription}
         if image_parts:
