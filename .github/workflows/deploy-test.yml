@@ -234,3 +234,47 @@ jobs:
         run: |
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 \
             "sudo -n journalctl -u serendib-cloud-test.service --since '2 hours ago' --no-pager | grep 'TEST_CHAT_DIAG' | tail -n 80 || true"
+
+      - name: Read test-only cancellation outcome
+        run: |
+          cat > /tmp/read-test-cancellation.py <<'PY'
+          import os
+          import re
+
+          import psycopg
+          from psycopg.rows import dict_row
+
+          values = {}
+          with open('/etc/serendibai/cloud-test.env', encoding='utf-8') as source:
+              for line in source:
+                  key, separator, value = line.strip().partition('=')
+                  if separator and key in {'DATABASE_URL', 'CLOUD_TEST_ALLOWED_PHONES'}:
+                      values[key] = value.strip('"\'')
+          phone = values.get('CLOUD_TEST_ALLOWED_PHONES', '').split(',')[0].strip()
+          if not re.fullmatch(r'\d{10,15}', phone) or not phone.endswith('0708'):
+              raise SystemExit('Test sender is not the allowlisted 0708 number')
+          with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on', row_factory=dict_row) as db:
+              link = db.execute('''select l.id as connection_id,l.customer_id,s.manual
+                  from portal_test_config t join portal_whatsapp_links l on l.id=t.connection_id
+                  join portal_test_chat_state s on s.connection_id=l.id and s.contact_phone=%s
+                  where l.enabled and l.message_replies_enabled''', (phone,)).fetchall()
+              if len(link) != 1:
+                  raise SystemExit('Test connection state is missing or ambiguous')
+              connection_id = link[0]['connection_id']
+              customer_id = link[0]['customer_id']
+              inbound = db.execute('''select e.status
+                  from portal_messages m left join portal_test_events e on e.provider_message_id=m.provider_message_id
+                  where m.connection_id=%s and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s
+                    and m.direction='inbound' and m.body ilike 'I need to cancel the Lagoon Breeze Maxi order%'
+                  order by m.created_at desc limit 1''', (connection_id, phone)).fetchone()
+              order = db.execute('''select status from portal_orders
+                  where customer_id=%s and regexp_replace(customer_phone,'[^0-9]','','g')=%s
+                    and items::text ilike '%Lagoon Breeze Maxi%'
+                  order by created_at desc limit 1''', (customer_id, phone)).fetchone()
+          print('TEST_SENDER_MANUAL=' + str(bool(link[0]['manual'])).lower())
+          print('TEST_CANCEL_REQUEST_FOUND=' + str(bool(inbound)).lower())
+          print('TEST_CANCEL_EVENT_STATUS=' + (inbound['status'] if inbound else 'missing'))
+          print('TEST_LAGOON_ORDER_STATUS=' + (order['status'] if order else 'missing'))
+          PY
+          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/read-test-cancellation.py ubuntu@13.207.194.210:/tmp/read-test-cancellation.py
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/read-test-cancellation.py; result=$?; sudo -n rm -f /tmp/read-test-cancellation.py; exit "$result"'
