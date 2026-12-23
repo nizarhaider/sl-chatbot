@@ -3,6 +3,13 @@ name: Deploy test voice agent
 on:
   push:
     branches: [test/isavra-staging]
+  workflow_dispatch:
+    inputs:
+      diagnostics_only:
+        description: Read non-content Test Agent diagnostics without deploying
+        required: true
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,6 +20,7 @@ concurrency:
 
 jobs:
   deploy:
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
     environment: isavra-test
     steps:
@@ -207,3 +215,22 @@ jobs:
           PY
           scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-session-check.py ubuntu@13.207.194.210:/tmp/cloud-test-session-check.py
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-session-check.py; result=$?; sudo -n rm -f /tmp/cloud-test-session-check.py; exit "$result"'
+
+  diagnostics:
+    if: github.event_name == 'workflow_dispatch' && inputs.diagnostics_only
+    runs-on: ubuntu-latest
+    environment: isavra-test
+    steps:
+      - name: Configure SSH
+        env:
+          EC2_SSH_KEY: ${{ secrets.SERENDIBAI_EC2_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$EC2_SSH_KEY" > ~/.ssh/ec2_key
+          chmod 600 ~/.ssh/ec2_key
+          printf '%s\n' '13.207.194.210 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDbPz7iUsRQYlcb36RgLnK71FWyZ+IIioep7eq8clRwj' >> ~/.ssh/known_hosts
+
+      - name: Read filtered Test Agent diagnostics
+        run: |
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 \
+            "sudo -n journalctl -u serendib-cloud-test.service --since '2 hours ago' --no-pager | grep 'TEST_CHAT_DIAG' | tail -n 80 || true"
