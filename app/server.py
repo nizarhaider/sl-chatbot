@@ -285,48 +285,106 @@ def photo_options_for_assessment(assessment, products):
     return similar[:3]
 
 
-def variant_stock_fallback(text, products, history, offer_order=True):
+def variant_stock_fallback(text, products, history, offer_order=True, include_price=False):
     if len(products) != 1:
         return ''
     requested_size = re.search(r'\b(?:uk\s*)?(\d{1,2})\b', text, re.IGNORECASE)
     product = products[0]
-    matches = []
+    normalized_text = normalized_product_text(text)
+    size_variants = []
     for variant in product.get('variant_stock') or []:
         options = variant.get('options') or []
+        if isinstance(options, dict):
+            options = [{'name': key, 'value': value} for key, value in options.items()]
+        options = [option for option in options if isinstance(option, dict)]
         size_options = [str(option.get('value', '')).strip() for option in options if 'size' in str(option.get('name', '')).casefold()]
-        if len(size_options) > 1:
-            return ''
-        if any('size' not in str(option.get('name', '')).casefold() for option in options):
-            return ''
-        if not size_options:
+        if len(size_options) != 1:
             continue
-        value = size_options[0]
-        numeric_size = re.search(r'\d{1,2}', value)
-        if requested_size and numeric_size and numeric_size.group() == requested_size.group(1):
-            matches.append((variant.get('in_stock'), value))
-            continue
+        size_value = size_options[0]
+        numeric_size = re.search(r'\d{1,2}', size_value)
         if requested_size:
+            if not numeric_size or numeric_size.group() != requested_size.group(1):
+                continue
+        else:
+            size_label = normalized_product_text(size_value)
+            if not size_label or not re.search(rf'(?<!\w){re.escape(size_label)}(?!\w)', normalized_text):
+                continue
+        size_variants.append((variant, options, size_value))
+    option_values = {
+        normalized_product_text(option.get('value', ''))
+        for _, options, _ in size_variants
+        for option in options
+        if 'size' not in str(option.get('name', '')).casefold() and normalized_product_text(option.get('value', ''))
+    }
+    requested_options = {
+        value for value in option_values
+        if re.search(rf'(?<!\w){re.escape(value)}(?!\w)', normalized_text)
+    }
+    matches = []
+    for variant, options, size_value in size_variants:
+        variant_options = {
+            normalized_product_text(option.get('value', ''))
+            for option in options
+            if 'size' not in str(option.get('name', '')).casefold()
+        }
+        if not requested_options.issubset(variant_options):
             continue
-        label = value.casefold()
-        if (len(label) > 1 and re.search(rf'(?<!\w){re.escape(label)}(?!\w)', text, re.IGNORECASE)) or (len(label) == 1 and re.search(rf'\bsize\s*{re.escape(label)}\b|\b{re.escape(label)}\s*size\b', text, re.IGNORECASE)):
-            matches.append((variant.get('in_stock'), value))
-    if not matches or any(stock is None for stock, _ in matches):
+        matches.append((variant, size_value))
+    if not matches:
         return ''
-    if len({size.casefold() for _, size in matches}) != 1:
+    if any(not isinstance(variant.get('in_stock'), bool) for variant, _ in matches):
         return ''
-    if len({stock for stock, _ in matches}) != 1:
-        return ''
-    available = any(stock for stock, _ in matches)
+    available_variants = [(variant, size_value) for variant, size_value in matches if variant['in_stock']]
+    unavailable_variants = [(variant, size_value) for variant, size_value in matches if not variant['in_stock']]
+    availability = ''
+    if available_variants and unavailable_variants:
+        labels = []
+        for variant, _ in available_variants:
+            options = variant.get('options') or []
+            if isinstance(options, dict):
+                options = [{'name': key, 'value': value} for key, value in options.items()]
+            label = ', '.join(
+                f"{option.get('name', 'Option')}: {str(option.get('value', '')).strip()}"
+                for option in options
+                if isinstance(option, dict) and 'size' not in str(option.get('name', '')).casefold() and option.get('value')
+            )
+            if label:
+                labels.append(label)
+        if not labels:
+            return ''
+        availability = ' (' + '; '.join(dict.fromkeys(labels)) + ')'
+        available = True
+    else:
+        available = bool(available_variants)
     language_sample = ' '.join([text, *(item['text'] for item in history[-6:] if item['role'] == 'user')])
     size = f'UK {requested_size.group(1)}' if requested_size else matches[0][1]
     name = product['name']
+    price_text = ''
+    if include_price:
+        price_variants = available_variants or matches
+        prices = {(variant.get('price'), variant.get('regular_price')) for variant, _ in price_variants if variant.get('price') not in (None, '')}
+        if len(prices) == 1:
+            price, regular = next(iter(prices))
+            try:
+                price = float(price)
+                regular = float(regular or price)
+                currency = str(product.get('currency') or '').strip()
+                current = f'{price:,.2f}'.rstrip('0').rstrip('.')
+                previous = f'{regular:,.2f}'.rstrip('0').rstrip('.')
+                price_text = f' at {currency} {current}' if currency else f' at {current}'
+                if regular > price:
+                    price_text += f' (regular {currency + " " if currency else ""}{previous})'
+            except (TypeError, ValueError):
+                price_text = ''
+        if not price_text:
+            price_text = ' I could not confirm the current price.'
     if re.search(r'[\u0b80-\u0bff]', language_sample):
-        return f'{size} அளவு {name} ' + ('கையிருப்பில் உள்ளது.' + (' ஆர்டர் செய்ய விரும்புகிறீர்களா?' if offer_order else '') if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?')
+        return f'{size} அளவு {name} ' + ('கையிருப்பில் உள்ளது.' + (' ஆர்டர் செய்ய விரும்புகிறீர்களா?' if offer_order else '') if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?') + availability + price_text
     if re.search(r'[\u0d80-\u0dff]', language_sample):
-        return f'{size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා.' + (' ඇණවුමක් දාන්න කැමතිද?' if offer_order else '') if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?')
+        return f'{size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා.' + (' ඇණවුමක් දාන්න කැමතිද?' if offer_order else '') if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?') + availability + price_text
     if re.search(r'\b(thiyenawada|tiyenawada|nadda|nathi|size eka)\b', language_sample, re.IGNORECASE):
-        return f'{size} size eka {name} eke ' + ('thiyenawa.' + (' Order eka danna kamathida?' if offer_order else '') if available else 'danata naha. Wena size ekak balannada?')
-    return f'Size {size} is ' + ('in stock' if available else 'out of stock') + f' for {name}.' + ((' Would you like to place an order?' if offer_order else '') if available else ' Would you like to try another size?')
+        return f'{size} size eka {name} eke ' + ('thiyenawa.' + (' Order eka danna kamathida?' if offer_order else '') if available else 'danata naha. Wena size ekak balannada?') + availability + price_text
+    return f'Size {size} is ' + ('in stock' + availability if available else 'out of stock') + f' for {name}.' + ((' Would you like to place an order?' if offer_order else '') if available else ' Would you like to try another size?') + price_text
 
 
 async def localize_chat_reply(client, reply, history, text):
@@ -1605,14 +1663,24 @@ def create_bridge_app():
                 photo_options = []
                 product_photo = ''
             chart_text_requested = bool(re.search(
-                r'\b(stock|available|availability|in stock|out of stock|bust|waist|hip|fit|price|cost|how much|thiyenawada|tiyenawada)\b|\buk\s*\d{1,2}\b',
+                r'\b(stock|available|availability|in stock|out of stock|bust|waist|hip|fit|price|cost|how much|keeyada|ganan|thiyenawada|tiyenawada)\b|\buk\s*\d{1,2}\b',
                 text,
                 re.IGNORECASE,
             ))
-            if chart_requested and chart_text_requested and not reply and selected:
-                reply = variant_stock_fallback(text, selected, history, offer_order=False)
-                if not reply and len(selected) == 1:
-                    product = selected[0]
+            if chart_requested and chart_text_requested and not reply:
+                candidate_names = products_mentioned(text, products) or products_mentioned(search_context, products)
+                candidates = [product for product in products if product.get('name') in candidate_names]
+                candidates = candidates or selected
+                if len(candidates) == 1 and candidates[0].get('website_id') and not candidates[0].get('stock_fresh'):
+                    await tools.live_product_stock(link.get('website_url'), candidates[0])
+                    candidates[0]['stock_fresh'] = candidates[0].get('website_in_stock') is not None or candidates[0].get('variant_stock') is not None
+                elif len(candidates) == 1 and not candidates[0].get('stock_fresh'):
+                    candidates[0]['website_in_stock'] = None
+                    candidates[0]['variant_stock'] = None
+                include_price = bool(re.search(r'\b(price|cost|how much|keeyada|ganan)\b', text, re.IGNORECASE))
+                reply = variant_stock_fallback(text, candidates, history, offer_order=False, include_price=include_price)
+                if not reply and len(candidates) == 1:
+                    product = candidates[0]
                     size = re.search(r'\b(?:uk\s*)?\d{1,2}\b', text, re.IGNORECASE)
                     if size:
                         reply = f"I sent the size chart, but I could not confirm {size.group().upper()} availability for {product['name']} from current stock data."
