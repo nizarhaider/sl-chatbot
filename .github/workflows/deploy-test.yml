@@ -265,12 +265,12 @@ jobs:
               inbound = db.execute('''select e.status
                   from portal_messages m left join portal_test_events e on e.provider_message_id=m.provider_message_id
                   where m.connection_id=%s and regexp_replace(m.contact_phone,'[^0-9]','','g')=%s
-                    and m.direction='inbound' and m.body ilike 'I need to cancel the Lagoon Breeze Maxi order%'
-                  order by m.created_at desc limit 1''', (connection_id, phone)).fetchone()
+                    and m.direction='inbound' and m.body ilike %s
+                  order by m.created_at desc limit 1''', (connection_id, phone, 'I need to cancel the Lagoon Breeze Maxi order%')).fetchone()
               order = db.execute('''select status from portal_orders
                   where customer_id=%s and regexp_replace(customer_phone,'[^0-9]','','g')=%s
-                    and items::text ilike '%Lagoon Breeze Maxi%'
-                  order by created_at desc limit 1''', (customer_id, phone)).fetchone()
+                    and items::text ilike %s
+                  order by created_at desc limit 1''', (customer_id, phone, '%Lagoon Breeze Maxi%')).fetchone()
           print('TEST_SENDER_MANUAL=' + str(bool(link[0]['manual'])).lower())
           print('TEST_CANCEL_REQUEST_FOUND=' + str(bool(inbound)).lower())
           print('TEST_CANCEL_EVENT_STATUS=' + (inbound['status'] if inbound else 'missing'))
