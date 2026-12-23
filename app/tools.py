@@ -233,6 +233,25 @@ class CallContext:
     peer_jid: str = ""
 
 
+def matching_cancel_orders(rows, reference):
+    if not reference:
+        return rows
+    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
+    reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
+
+    def matches_item(item):
+        item_text = " ".join(str(item.get(field, "")) for field in ("name", "details", "size", "color", "colour")).casefold()
+        item_terms = set(re.findall(r"[a-z0-9]+", item_text))
+        return reference.casefold() in item_text or bool(reference_terms and reference_terms.issubset(item_terms))
+
+    return [
+        row for row in rows
+        if str(row["id"]) == reference
+        or row["call_id"] == reference
+        or any(matches_item(item) for item in row["items"] or [])
+    ]
+
+
 VOICE_TOOLS = [
     FunctionSchema(
         "search_knowledge",
@@ -1633,25 +1652,7 @@ class DatabaseTools:
                        and status in ('placed','processing') order by created_at desc limit 20""",
                     params,
                 ).fetchall()
-                if reference:
-                    generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
-                    reference_terms = set(re.findall(r"[a-z0-9]+", reference.casefold())) - generic_terms
-
-                    def matches_item(item):
-                        item_text = " ".join(str(item.get(field, "")) for field in ("name", "details", "size", "color", "colour")).casefold()
-                        item_terms = set(re.findall(r"[a-z0-9]+", item_text))
-                        return reference.casefold() in item_text or bool(reference_terms and reference_terms.issubset(item_terms))
-
-                    matches = [
-                        row for row in rows
-                        if str(row["id"]) == reference
-                        or row["call_id"] == reference
-                        or any(matches_item(item) for item in row["items"] or [])
-                    ]
-                    if not matches:
-                        return {"ok": False, "code": "order_not_found"}
-                else:
-                    matches = rows
+                matches = matching_cancel_orders(rows, reference)
                 if not matches:
                     return {"ok": False, "code": "order_not_found"}
                 if len(matches) > 1:
