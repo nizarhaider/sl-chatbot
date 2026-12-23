@@ -123,3 +123,62 @@ jobs:
           PY
           scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-diagnostic.py ubuntu@13.207.194.210:/tmp/cloud-test-diagnostic.py
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'set -o pipefail; sudo -n grep -E "^(DATABASE_URL|CLOUD_TEST_ALLOWED_PHONES|CLOUD_TEST_ALLOW_ANY|CLOUD_TEST_ENV_TOKEN|PHONE_NUMBER_ID)=" /etc/serendibai/cloud-test.env | sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-diagnostic.py; result=$?; sudo -n rm -f /tmp/cloud-test-diagnostic.py; exit "$result"'
+
+      - name: Verify test session controls without sending WhatsApp messages
+        run: |
+          cat > /tmp/cloud-test-session-check.py <<'PY'
+          import json
+          import subprocess
+          import urllib.request
+
+          import psycopg
+          from psycopg.rows import dict_row
+
+          required = {'CLOUD_TEST_ALLOWED_PHONES', 'LINKED_BRIDGE_SECRET', 'DATABASE_URL'}
+          values = {}
+          with open('/etc/serendibai/cloud-test.env', encoding='utf-8') as source:
+              for line in source:
+                  key, separator, value = line.strip().partition('=')
+                  if separator and key in required:
+                      values[key] = value.strip('"\'')
+          phone = values['CLOUD_TEST_ALLOWED_PHONES'].split(',')[0].strip()
+          secret = values['LINKED_BRIDGE_SECRET']
+          unit = subprocess.check_output(
+              ['systemctl', 'show', 'serendib-cloud-test.service', '-p', 'ExecStart', '--value'], text=True
+          )
+          if '--workers 1' not in unit:
+              raise SystemExit('Test service must use one worker')
+
+          def call(path):
+              request = urllib.request.Request(
+                  'http://127.0.0.1:8108/test/' + path,
+                  data=json.dumps({'phone': phone}).encode(),
+                  headers={'Authorization': 'Bearer ' + secret, 'Content-Type': 'application/json'},
+                  method='POST',
+              )
+              with urllib.request.urlopen(request, timeout=10) as response:
+                  return json.load(response)
+
+          reset = call('reset-session')
+          resumed = call('resume-session')
+          if not reset.get('ok') or reset.get('manual') or not resumed.get('ok') or resumed.get('manual'):
+              raise SystemExit('Test reset/resume returned invalid state')
+          if reset.get('session_started_at') != resumed.get('session_started_at'):
+              raise SystemExit('Resume changed the session epoch')
+
+          try:
+              with psycopg.connect(values['DATABASE_URL'], connect_timeout=8, options='-c default_transaction_read_only=on', row_factory=dict_row) as db:
+                  rows = db.execute('''select s.manual from portal_test_chat_state s
+                      join portal_test_config t on t.connection_id=s.connection_id
+                      where s.contact_phone=%s''', (phone,)).fetchall()
+          except Exception:
+              raise SystemExit('Test database state check failed') from None
+          if len(rows) != 1 or rows[0]['manual']:
+              raise SystemExit('Test state is missing or Manual is enabled')
+          print('TEST_SINGLE_WORKER=true')
+          print('TEST_SESSION_RESET_AND_RESUME=true')
+          print('TEST_SESSION_EPOCH_PRESERVED=true')
+          print('TEST_MANUAL_OFF=true')
+          PY
+          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-session-check.py ubuntu@13.207.194.210:/tmp/cloud-test-session-check.py
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/cloud-test-session-check.py; result=$?; sudo -n rm -f /tmp/cloud-test-session-check.py; exit "$result"'
