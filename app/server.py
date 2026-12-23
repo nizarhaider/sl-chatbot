@@ -74,19 +74,6 @@ def rank_photo_matches(scores):
     return ([best], others[:3]) if confident else ([], ranked[:3])
 
 
-def is_size_chart_request(text):
-    return bool(re.search(r'\b(?:size|sizing|measurement|measurements|body measurement)?\s*(?:chart|guide)\b', text, re.IGNORECASE))
-
-
-def is_size_chart_only_request(text):
-    remaining = re.sub(r'\b(?:size|sizing|measurement|measurements|body measurement)?\s*(?:chart|guide)\b', '', text, flags=re.IGNORECASE)
-    return is_size_chart_request(text) and not re.search(
-        r'\b(?:stock|available|availability|in stock|out of stock|fit|fitting|bust|waist|hip|price|cost|how much|fabric|material|colour|color|order)\b|\buk\s*\d{1,2}\b',
-        remaining,
-        re.IGNORECASE,
-    )
-
-
 def photo_type_compatible(garment_type, image):
     conflicts = {
         'jumpsuit': r'\b(?:dress|skirt|trousers?|pants|shorts|blazer|shirt|top)\b',
@@ -119,31 +106,6 @@ async def chat_is_manual(connection_id, recipient, secret):
         response = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
         response.raise_for_status()
         return response.json().get('manual', True)
-
-
-async def send_isavra_size_chart(client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text):
-    chart = next((doc for doc in references['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
-    if not chart:
-        data = await tools.text_reply_data(connection_id, 'Isavra size chart')
-        if data:
-            chart = next((doc for doc in data[1]['knowledge'] if 'size chart' in doc['name'].casefold() and doc.get('image')), None)
-    sent = False
-    if chart and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
-        try:
-            if await chat_is_manual(connection_id, recipient, secret):
-                return {'reply': '', 'manual_handover': True}
-            sent = await whatsapp_api.send_image_message(recipient, '', base64.b64decode(chart['image']), chart.get('image_type') or 'image/jpeg', connection_id)
-        except (httpx.HTTPError, ValueError, binascii.Error):
-            logger.exception('Size chart delivery failed')
-    await tools.record_message(
-        link['customer_id'], link['agent_id'], connection_id, peer,
-        '[Size chart image sent]' if sent else '[Size chart image failed]',
-        'sent' if sent else 'failed', 'chart-reply:' + message_id, message_id, source='linked_device',
-    )
-    if sent:
-        return {'reply': ''}
-    reply = await localize_chat_reply(client, 'Sorry, I could not send the size chart just now. Please try again.', history, text)
-    return {'reply': reply}
 
 
 async def describe_chat_image(client, part, text):
@@ -1276,9 +1238,6 @@ def create_bridge_app():
             link['tools'] = [tool for tool in link.get('tools', []) if tool in allowed]
             link['portal_tools'] = [tool for tool in link.get('portal_tools', []) if tool in allowed]
         isavra = link.get('company_name', '').casefold().startswith('isavra')
-        if isavra and is_size_chart_only_request(text):
-            result = await send_isavra_size_chart(request.app.state.chat_client, tools, link, references, connection_id, recipient, peer, message_id, secret, history, text)
-            return {**result, 'transcription': transcription}
         if image_parts:
             photo_candidates = await tools.search_product_images(link['customer_id'], None, image_bytes)
             photo_candidates = photo_candidates if isinstance(photo_candidates, list) else []
