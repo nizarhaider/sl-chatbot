@@ -29,12 +29,22 @@ where c.status in ('completed','ended') and c.transcript ~* '(^|\\n)(caller|cust
 """
 
 CHAT_SQL = """
-with messages as (
-    select id,customer_id,agent_id,coalesce(connection_id,agent_id) connection,
-           portal_metric_phone(contact_phone) phone,direction,body,created_at
-    from portal_messages where status in ('received','sent') and created_at <= %s
+with candidate_keys as materialized (
+    select distinct customer_id,coalesce(connection_id,agent_id) connection,
+           portal_metric_phone(coalesce(nullif(display_phone,''),nullif(contact_phone,''),peer_jid)) phone
+    from portal_messages m where status in ('received','sent') and created_at >= %s and created_at <= %s
       and not exists(select 1 from portal_metric_excluded_contacts x
-                     where portal_metric_phone(x.phone)=portal_metric_phone(contact_phone))
+                     where portal_metric_phone(x.phone)=portal_metric_phone(coalesce(nullif(display_phone,''),nullif(contact_phone,''),peer_jid)))
+), messages as (
+    select m.id,m.customer_id,m.agent_id,coalesce(m.connection_id,m.agent_id) connection,
+           portal_metric_phone(coalesce(nullif(m.display_phone,''),nullif(m.contact_phone,''),m.peer_jid)) phone,
+           m.direction,m.body,m.created_at
+    from portal_messages m join candidate_keys k
+      on k.customer_id=m.customer_id and k.connection=coalesce(m.connection_id,m.agent_id)
+      and k.phone=portal_metric_phone(coalesce(nullif(m.display_phone,''),nullif(m.contact_phone,''),m.peer_jid))
+    where m.status in ('received','sent') and m.created_at <= %s
+      and not exists(select 1 from portal_metric_excluded_contacts x
+                     where portal_metric_phone(x.phone)=portal_metric_phone(coalesce(nullif(m.display_phone,''),nullif(m.contact_phone,''),m.peer_jid)))
 ), gaps as (
     select *,lag(created_at) over w previous from messages
     window w as (partition by customer_id,connection,phone order by created_at,id)
@@ -121,15 +131,15 @@ def store_assessment(db, client, model, entry):
 def run(db, client, model, as_of):
     run_date = as_of.date()
     db.execute("update portal_cx_scores set flagged=true where score=6 and flagged is distinct from true")
-    first_run = db.execute("select min(run_date) from portal_cx_score_runs").fetchone()[0] or run_date
-    start_date = date.fromisoformat(os.environ.get("CX_SCORE_START_DATE", str(first_run - timedelta(days=1))))
-    start = datetime.combine(start_date, clock_time.min, LOCAL_TZ)
+    last_success = db.execute("select max(finished_at) from portal_cx_score_runs where status='succeeded'").fetchone()[0]
+    requested_start = os.environ.get("CX_SCORE_START_DATE")
+    start = datetime.combine(date.fromisoformat(requested_start), clock_time.min, LOCAL_TZ) if requested_start else (last_success or as_of) - timedelta(hours=48)
     db.execute("""insert into portal_cx_score_runs(run_date,status) values (%s,'running')
                   on conflict(run_date) do update set status='running',started_at=now(),finished_at=null,error=null""", (run_date,))
     db.commit()
     try:
         calls = db.execute(VOICE_SQL, (start, as_of)).fetchall()
-        chats = db.execute(CHAT_SQL, (as_of, start, as_of)).fetchall()
+        chats = db.execute(CHAT_SQL, (start, as_of, as_of, start, as_of)).fetchall()
         db.commit()
         skipped = 0
         for entry in calls + chats:

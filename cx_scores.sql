@@ -15,3 +15,8 @@ create table if not exists portal_cx_score_runs (
 );
 create index if not exists portal_cx_scores_recent on portal_cx_scores(conversation_ended_at desc,id);
 create index if not exists portal_cx_scores_workspace_recent on portal_cx_scores(customer_id,conversation_ended_at desc,id);
+create index if not exists portal_messages_cx_candidates on portal_messages(created_at,id);
+create index if not exists portal_messages_cx_history on portal_messages(
+  customer_id,(coalesce(connection_id,agent_id)),
+  (portal_metric_phone(coalesce(nullif(display_phone,''),nullif(contact_phone,''),peer_jid))),created_at,id
+);
