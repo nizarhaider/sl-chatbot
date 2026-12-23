@@ -97,7 +97,15 @@ def photo_product_in_stock(product):
 
 async def chat_is_manual(connection_id, recipient, secret):
     if os.environ.get('CLOUD_TEST_MODE') == '1':
-        return False
+        phone = str(recipient).split('@', 1)[0]
+        if not re.fullmatch(r'\d{10,15}', phone):
+            return True
+        def test_manual_state():
+            with connection() as db:
+                row = db.execute('''select manual from portal_test_chat_state
+                    where connection_id=%s and contact_phone=%s''', (connection_id, phone)).fetchone()
+            return True if not row else bool(row['manual'])
+        return await asyncio.to_thread(test_manual_state)
     async with httpx.AsyncClient(timeout=5) as client:
         response = await client.post('http://127.0.0.1:8099/manual-status', headers={'Authorization': f'Bearer {secret}'}, json={'connection': connection_id, 'peer': recipient})
         response.raise_for_status()
@@ -1197,7 +1205,7 @@ def create_bridge_app():
             return {'reply': '', 'transcription': transcription}
         link, references = data
         if os.environ.get('CLOUD_TEST_MODE') == '1':
-            allowed = {'create_order', 'create_ticket'}
+            allowed = {'create_order', 'cancel_order', 'create_ticket'}
             link['tools'] = [tool for tool in link.get('tools', []) if tool in allowed]
             link['portal_tools'] = [tool for tool in link.get('portal_tools', []) if tool in allowed]
         isavra = link.get('company_name', '').casefold().startswith('isavra')

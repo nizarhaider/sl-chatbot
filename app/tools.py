@@ -1006,6 +1006,8 @@ class DatabaseTools:
     async def voice_chat_history(self, context):
         if not context.customer_id:
             return None
+        if os.environ.get("CLOUD_TEST_MODE") == "1" and not context.connection_id:
+            return None
         if context.connection_id:
             peer = context.peer_jid.split("@", 1)[0]
             if not re.fullmatch(r"\d{6,20}@(lid|s\.whatsapp\.net)", context.peer_jid):
@@ -1016,13 +1018,20 @@ class DatabaseTools:
                 return None
         def load():
             with connection() as db:
+                session_filter = ''
+                params = (context.customer_id, context.connection_id or None, [peer] if context.connection_id else [peer, "+" + peer])
+                if os.environ.get("CLOUD_TEST_MODE") == "1" and context.connection_id:
+                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
+                        where connection_id=%s and contact_phone=%s),now())'''
+                    params = (*params, context.connection_id, peer)
                 return db.execute(
-                    """select direction,left(body,1000) as body from portal_messages
+                    f"""select direction,left(body,1000) as body from portal_messages
                        where customer_id=%s and connection_id is not distinct from %s
                        and contact_phone=any(%s) and direction in ('inbound','outbound')
                        and status in ('received','sent') and created_at>now()-interval '2 days'
+                       {session_filter}
                        order by created_at desc,id desc limit 12""",
-                    (context.customer_id, context.connection_id or None, [peer] if context.connection_id else [peer, "+" + peer]),
+                    params,
                 ).fetchall()
         try:
             return list(reversed(await asyncio.to_thread(load)))
@@ -1033,13 +1042,19 @@ class DatabaseTools:
     async def message_history(self, connection_id, phone, exclude_message_id):
         def load():
             with connection() as db:
+                session_filter = ''
+                params = (connection_id, phone, exclude_message_id)
+                if os.environ.get('CLOUD_TEST_MODE') == '1':
+                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
+                        where connection_id=%s and contact_phone=%s),now())'''
+                    params = (connection_id, phone, exclude_message_id, connection_id, phone)
                 rows = db.execute(
-                    """select direction,body,provider_message_id from portal_messages
+                    f"""select direction,body,provider_message_id from portal_messages
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
-                         and created_at>now()-interval '2 days'
+                         and created_at>now()-interval '2 days' {session_filter}
                        order by created_at desc,id desc limit 15""",
-                    (connection_id, phone, exclude_message_id),
+                    params,
                 ).fetchall()
                 return [
                     {"role": "user" if row["direction"] == "inbound" else "model", "text": row["body"], "photo_reply": str(row["provider_message_id"] or "").startswith("image-reply:")}
@@ -1603,17 +1618,26 @@ class DatabaseTools:
                 )
                 return {"ok": True, "appointment": row}
             if name == "cancel_order":
+                if os.environ.get("CLOUD_TEST_MODE") == "1" and not context.connection_id:
+                    return {"ok": False, "code": "test_connection_missing"}
                 phone = valid_order_phone(context.caller_phone)
                 if not phone:
                     return {"ok": False, "code": "order_phone_missing"}
                 phone_digits = re.sub(r"\D", "", phone)
                 reference = str(arguments.get("order_reference", "")).strip()[:200]
+                session_filter = ""
+                params = (customer_id, phone_digits)
+                if os.environ.get("CLOUD_TEST_MODE") == "1" and context.connection_id:
+                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
+                        where connection_id=%s and contact_phone=%s),now())'''
+                    params = (*params, context.connection_id, phone_digits)
                 rows = db.execute(
-                    """select id,call_id,customer_name,customer_phone,items,status,created_at
+                    f"""select id,call_id,customer_name,customer_phone,items,status,created_at
                        from portal_orders where customer_id=%s
                        and regexp_replace(customer_phone,'[^0-9]','','g')=%s
+                       {session_filter}
                        and status in ('placed','processing') order by created_at desc limit 20""",
-                    (customer_id, phone_digits),
+                    params,
                 ).fetchall()
                 if reference:
                     generic_terms = {"a", "an", "the", "my", "this", "that", "one", "i", "it", "for", "with", "please", "order", "item", "cancel", "stop", "send", "ship", "going", "ahead", "from", "dont", "don", "t", "not", "size", "uk"}
