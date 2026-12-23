@@ -991,14 +991,18 @@ class LinkedAudioSerializer(FrameSerializer):
 
 def create_bridge_app():
     async def retry_notifications():
+        idle_delay = 10
         async with httpx.AsyncClient(timeout=35) as client:
             while True:
+                has_work = False
+                failed = False
                 try:
                     job = await query("""select order_id from portal_notification_deliveries
                         where (status='pending' and next_attempt_at<=now())
                            or (status='processing' and lease_until<now())
                         order by next_attempt_at limit 1""")
                     if job:
+                        has_work = True
                         response = await client.post(
                             'https://portal.serendibai.lk/api/order-notification',
                             headers={'Authorization': f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
@@ -1010,6 +1014,7 @@ def create_bridge_app():
                            or (status='processing' and lease_until<now())
                         order by next_attempt_at limit 1""")
                     if appointment:
+                        has_work = True
                         response = await client.post(
                             'https://portal.serendibai.lk/api/appointment-notification',
                             headers={'Authorization': f"Bearer {os.environ.get('LINKED_BRIDGE_SECRET', '')}"},
@@ -1017,8 +1022,13 @@ def create_bridge_app():
                         )
                         response.raise_for_status()
                 except (httpx.HTTPError, psycopg.Error, OSError):
+                    failed = True
                     logger.exception('Notification retry failed')
-                await asyncio.sleep(10)
+                if has_work or failed:
+                    idle_delay = 10
+                else:
+                    idle_delay = min(idle_delay * 2, 3600)
+                await asyncio.sleep(idle_delay)
 
     async def refresh_catalogue():
         while True:
@@ -1028,12 +1038,12 @@ def create_bridge_app():
                         where lower(c.business_name)='isavra' and c.website_url<>''
                         and not exists (select 1 from portal_events e where e.customer_id=c.id
                             and e.action='catalogue.website_refresh'
-                            and e.created_at > now() - interval '1 day')""").fetchall()
+                            and e.created_at > now() - interval '1 hour')""").fetchall()
                 for row in rows:
                     await DatabaseTools().import_website(row['id'], row['website_url'])
             except (ValueError, TypeError, aiohttp.ClientError, TimeoutError, OSError, psycopg.Error):
                 logger.exception('Catalogue refresh failed')
-            await asyncio.sleep(60)
+            await asyncio.sleep(3600)
 
     @asynccontextmanager
     async def bridge_lifespan(app):
