@@ -285,7 +285,7 @@ def photo_options_for_assessment(assessment, products):
     return similar[:3]
 
 
-def variant_stock_fallback(text, products, history):
+def variant_stock_fallback(text, products, history, offer_order=True):
     if len(products) != 1:
         return ''
     requested_size = re.search(r'\b(?:uk\s*)?(\d{1,2})\b', text, re.IGNORECASE)
@@ -321,12 +321,12 @@ def variant_stock_fallback(text, products, history):
     size = f'UK {requested_size.group(1)}' if requested_size else matches[0][1]
     name = product['name']
     if re.search(r'[\u0b80-\u0bff]', language_sample):
-        return f'{size} அளவு {name} ' + ('கையிருப்பில் உள்ளது. ஆர்டர் செய்ய விரும்புகிறீர்களா?' if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?')
+        return f'{size} அளவு {name} ' + ('கையிருப்பில் உள்ளது.' + (' ஆர்டர் செய்ய விரும்புகிறீர்களா?' if offer_order else '') if available else 'கையிருப்பில் இல்லை. வேறு அளவைப் பார்க்கலாமா?')
     if re.search(r'[\u0d80-\u0dff]', language_sample):
-        return f'{size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා. ඇණවුමක් දාන්න කැමතිද?' if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?')
+        return f'{size} ප්‍රමාණය {name} ' + ('සඳහා තිබෙනවා.' + (' ඇණවුමක් දාන්න කැමතිද?' if offer_order else '') if available else 'සඳහා දැනට නැහැ. වෙනත් ප්‍රමාණයක් බලමුද?')
     if re.search(r'\b(thiyenawada|tiyenawada|nadda|nathi|size eka)\b', language_sample, re.IGNORECASE):
-        return f'{size} size eka {name} eke ' + ('thiyenawa. Order eka danna kamathida?' if available else 'danata naha. Wena size ekak balannada?')
-    return f'Size {size} is ' + ('in stock' if available else 'out of stock') + f' for {name}.' + (' Would you like to place an order?' if available else ' Would you like to try another size?')
+        return f'{size} size eka {name} eke ' + ('thiyenawa.' + (' Order eka danna kamathida?' if offer_order else '') if available else 'danata naha. Wena size ekak balannada?')
+    return f'Size {size} is ' + ('in stock' if available else 'out of stock') + f' for {name}.' + ((' Would you like to place an order?' if offer_order else '') if available else ' Would you like to try another size?')
 
 
 async def localize_chat_reply(client, reply, history, text):
@@ -1604,6 +1604,24 @@ def create_bridge_app():
             if not has_image and chart_requested and media_request != 'both':
                 photo_options = []
                 product_photo = ''
+            chart_text_requested = bool(re.search(
+                r'\b(stock|available|availability|in stock|out of stock|bust|waist|hip|fit|price|cost|how much|thiyenawada|tiyenawada)\b|\buk\s*\d{1,2}\b',
+                text,
+                re.IGNORECASE,
+            ))
+            if chart_requested and chart_text_requested and not reply and selected:
+                reply = variant_stock_fallback(text, selected, history, offer_order=False)
+                if not reply and len(selected) == 1:
+                    product = selected[0]
+                    size = re.search(r'\b(?:uk\s*)?\d{1,2}\b', text, re.IGNORECASE)
+                    if size:
+                        reply = f"I sent the size chart, but I could not confirm {size.group().upper()} availability for {product['name']} from current stock data."
+                    elif isinstance(product.get('website_in_stock'), bool):
+                        status = 'in stock' if product['website_in_stock'] else 'out of stock'
+                        reply = f"{product['name']} is currently {status}."
+                if not reply:
+                    reply = 'I sent the size chart, but I could not confirm current stock for the requested item.'
+                localize_reply = True
             if has_image and not image_assessment['matches'] and not reply:
                 reply = 'I cannot confirm the exact catalogue item from this photo. Could you share the item name or a clearer picture?'
                 localize_reply = True
