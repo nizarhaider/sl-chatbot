@@ -1625,17 +1625,11 @@ class DatabaseTools:
                     return {"ok": False, "code": "order_phone_missing"}
                 phone_digits = re.sub(r"\D", "", phone)
                 reference = str(arguments.get("order_reference", "")).strip()[:200]
-                session_filter = ""
                 params = (customer_id, phone_digits)
-                if os.environ.get("CLOUD_TEST_MODE") == "1" and context.connection_id:
-                    session_filter = '''and created_at >= coalesce((select session_started_at from portal_test_chat_state
-                        where connection_id=%s and contact_phone=%s),now())'''
-                    params = (*params, context.connection_id, phone_digits)
                 rows = db.execute(
-                    f"""select id,call_id,customer_name,customer_phone,items,status,created_at
+                    """select id,call_id,customer_name,customer_phone,items,status,created_at
                        from portal_orders where customer_id=%s
                        and regexp_replace(customer_phone,'[^0-9]','','g')=%s
-                       {session_filter}
                        and status in ('placed','processing') order by created_at desc limit 20""",
                     params,
                 ).fetchall()

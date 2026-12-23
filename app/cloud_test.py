@@ -281,7 +281,8 @@ async def webhook(request: Request):
                     link = await asyncio.to_thread(reserve_message, phone, message_id, text)
                     if not link:
                         continue
-                    if await asyncio.to_thread(test_chat_state, link['id'], phone):
+                    manual_cancel_only = await asyncio.to_thread(test_chat_state, link['id'], phone)
+                    if manual_cancel_only and kind != 'text':
                         await asyncio.to_thread(mark_event, message_id, 'completed')
                         continue
                     recipient_token = test_reply_recipient.set(phone)
@@ -290,7 +291,8 @@ async def webhook(request: Request):
                     try:
                         recipient = phone + '@s.whatsapp.net'
                         payload = {'connection': link['id'], 'peer': phone, 'recipient': recipient, 'sender_phone': phone,
-                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false'}
+                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false',
+                            'manual_cancel_only': manual_cancel_only}
                         if image:
                             payload['image'] = base64.b64encode(image).decode()
                         async with httpx.AsyncClient(transport=httpx.ASGITransport(app=request.app.state.bridge), base_url='http://test') as client:
@@ -299,8 +301,8 @@ async def webhook(request: Request):
                         result = response.json()
                         reply = result.get('reply', '').strip()
                         logger.warning(
-                            'TEST_CHAT_DIAG stage=cloud_bridge_result reply_present=%s manual=%s',
-                            bool(reply), bool(result.get('manual_handover')),
+                            'TEST_CHAT_DIAG stage=cloud_bridge_result reply_present=%s manual=%s cancel_only=%s',
+                            bool(reply), bool(result.get('manual_handover')), manual_cancel_only,
                         )
                         if result.get('manual_handover'):
                             await asyncio.to_thread(set_test_chat_manual, link['id'], phone, True)

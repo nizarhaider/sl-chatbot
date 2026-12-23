@@ -1171,6 +1171,7 @@ def create_bridge_app():
         if not secret or not hmac.compare_digest(request.headers.get('authorization', ''), f'Bearer {secret}'):
             raise HTTPException(status_code=401)
         body = await request.json()
+        manual_cancel_only = os.environ.get('CLOUD_TEST_MODE') == '1' and body.get('manual_cancel_only') is True
         connection_id, peer = body.get('connection', ''), body.get('peer', '')
         message_id, text = body.get('message_id', ''), body.get('text', '')
         recipient = body.get('recipient', '')
@@ -1390,6 +1391,8 @@ def create_bridge_app():
         available_tools = sorted(set(link.get('tools') or []) | set(link.get('portal_tools') or []))
         if 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or []):
             available_tools.append('cancel_order')
+        if manual_cancel_only:
+            available_tools = ['cancel_order'] if 'cancel_order' in available_tools else []
             instructions.append('When the latest message asks to cancel an order, use cancel_order instead of creating a ticket or replying to an earlier topic. Pass only the order reference or item the customer supplied. If the action finds no or multiple matching open orders, ask for the item or reference it needs; claim cancellation only after the tool succeeds.')
         instructions.append('Enabled tool capabilities for this chat: ' + json.dumps(available_tools, ensure_ascii=False) + '. Treat this as the complete list of actions the agent can perform. Set business_action_requested true when the customer asks the business to perform an operational action or change, rather than provide information. Set business_action_tool to the exact enabled non-ticket tool that performs that request, or an empty string if no such tool exists. For cancel_order, put only the order reference or item description the customer supplied in business_action_order_reference; leave it empty if none was supplied. Never ticket an action that a listed tool can execute. Never use create_ticket as the requested action tool. Set business_action_status to supported only when that named tool can perform the request, needs_customer_input only when the customer must provide details for a supported action, team_followup when the required action is absent, and not_applicable only when no business action was requested. For team_followup, create a ticket with the request and available context if create_ticket is enabled. Do not claim an outcome for an action before its tool succeeds.')
         instructions.append('Follow the language and script of the most recent substantive customer messages, including romanized Sinhala or Tamil. Older messages must not override it. Short replies, product names, numbers and English loanwords alone do not mean the customer switched to English. Return JSON with reply, media_request, product_photo, product_photo_intent, product_photo_color, product_photo_count, product_photo_all_views, and knowledge_image. Set product_photo_color only when the customer clearly requests a color shown in verified photo metadata; map names only when metadata confirms them. Set product_photo_intent to more only for additional views of the same shared product, similar only for different products, and single for a normal/repeated photo request. When a size chart is requested, set knowledge_image to the exact name of the referenced image document if applicable. If no applicable chart exists for the referenced product, explain that clearly in the customer’s language and do not claim it was sent. If the customer also currently asks about a product, answer that question briefly. Do not repeat the chart offer when it has been explicitly requested. Do not provide a chart link or measurements in place of the image.')
@@ -1424,9 +1427,12 @@ def create_bridge_app():
                 action_status = response.get('business_action_status', 'not_applicable')
                 action_tool = response.get('business_action_tool', '')
                 cancellation_requested = response.get('business_action_requested') is True and action_tool == 'cancel_order' and action_tool in available_tools
+                if manual_cancel_only and not cancellation_requested:
+                    return {'reply': '', 'transcription': transcription}
                 if cancellation_requested:
                     action_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
                     cancellation = await tools.execute('cancel_order', {'order_reference': response.get('business_action_order_reference', '')}, action_context)
+                    logger.warning('TEST_CHAT_DIAG stage=cancel_action ok=%s code=%s', bool(cancellation.get('ok')), cancellation.get('code') or '')
                     response.update(media_request='none', product_photo='', product_photo_intent='single', product_photo_color='', product_photo_all_views=False, product_photo_view='any', knowledge_image='', order_confirmation=False)
                     if cancellation.get('ok'):
                         try:
