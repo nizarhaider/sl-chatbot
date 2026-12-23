@@ -791,6 +791,7 @@ class Calls:
                     self.reservations.discard(call_id)
 
     async def retry_loop(self, app):
+        idle_delay = 10
         while True:
             try:
                 if app.state.voice_ready and len(self.connections) + len(self.reservations) < int(os.environ.get("MAX_CALLS", str(DEFAULT_MAX_CALLS))):
@@ -806,11 +807,15 @@ class Calls:
                         (os.environ["VOICE_AGENT_ID"],),
                     )
                     if row:
+                        idle_delay = 10
                         await self.request_case(row["id"])
                         continue
             except Exception:
                 logger.exception("Retry worker failed")
-            await asyncio.sleep(10)
+                idle_delay = 10
+            else:
+                idle_delay = min(idle_delay * 2, 3600)
+            await asyncio.sleep(idle_delay)
 
     async def close(self):
         await asyncio.gather(
