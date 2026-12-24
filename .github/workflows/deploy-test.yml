@@ -38,34 +38,22 @@ jobs:
           printf '%s\n' "$GITHUB_SHA" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'cat > /opt/serendibai/voice-agent-test/.deployed-commit'
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; sudo systemctl status serendib-cloud-test.service --no-pager -l; exit 1'
 
-      - name: Set isolated tester allowlist
-        env:
-          TEST_ALLOWED_PHONES: ${{ secrets.CLOUD_TEST_ALLOWED_PHONES }}
+      - name: Open isolated test number
         run: |
-          test -n "$TEST_ALLOWED_PHONES"
-          cat > /tmp/update-cloud-test-env.py <<'PY'
+          ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python -' <<'PY'
           import os
-          import re
-          import sys
           import tempfile
 
-          allowed = sys.stdin.read().strip()
-          if not re.fullmatch(r'\d{10,15}', allowed):
-              sys.exit(1)
           path = '/etc/serendibai/cloud-test.env'
+          with open(path, encoding='utf-8') as source:
+              lines = [line for line in source if not line.startswith(('CLOUD_TEST_ALLOW_ANY=', 'CLOUD_TEST_ALLOWED_PHONES='))]
           fd, temporary = tempfile.mkstemp(dir='/etc/serendibai')
-          with os.fdopen(fd, 'w', encoding='utf-8') as target, open(path, encoding='utf-8') as source:
-              for line in source:
-                  if line.startswith(('CLOUD_TEST_ALLOW_ANY=', 'CLOUD_TEST_ALLOWED_PHONES=')):
-                      continue
-                  target.write(line)
-              target.write('CLOUD_TEST_ALLOW_ANY=0\n')
-              target.write(f'CLOUD_TEST_ALLOWED_PHONES={allowed}\n')
+          with os.fdopen(fd, 'w', encoding='utf-8') as target:
+              target.writelines(lines)
+              target.write('CLOUD_TEST_ALLOW_ANY=1\nCLOUD_TEST_ALLOWED_PHONES=\n')
           os.chmod(temporary, 0o600)
           os.replace(temporary, path)
           PY
-          scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/update-cloud-test-env.py ubuntu@13.207.194.210:/tmp/update-cloud-test-env.py
-          printf '%s' "$TEST_ALLOWED_PHONES" | ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n /opt/serendibai/voice-agent-test/.venv/bin/python /tmp/update-cloud-test-env.py; result=$?; sudo -n rm -f /tmp/update-cloud-test-env.py; exit "$result"'
           ssh -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 ubuntu@13.207.194.210 'sudo -n systemctl restart serendib-cloud-test.service && for attempt in $(seq 1 30); do if systemctl is-active --quiet serendib-cloud-test.service && curl --silent --fail --max-time 3 http://127.0.0.1:8108/openapi.json >/dev/null; then echo "Test runtime is healthy."; exit 0; fi; sleep 2; done; exit 1'
 
       - name: Check test runtime binding without exposing configuration
@@ -119,7 +107,7 @@ jobs:
           print(f'ALLOWED_PHONE_COUNT={allowed_phone_count}')
           print(f'TEST_DB_BRANCH_MATCH={str(db_branch_matches).lower()}')
           print(f'TEST_DB_MARKER_MATCH={str(db_marker_matches).lower()}')
-          if not (phone_matches and not allow_any and allowed_phone_count > 0 and db_branch_matches and db_marker_matches):
+          if not (phone_matches and allow_any and allowed_phone_count == 0 and db_branch_matches and db_marker_matches):
               sys.exit(1)
           PY
           scp -i ~/.ssh/ec2_key -o BatchMode=yes -o ConnectTimeout=15 /tmp/cloud-test-diagnostic.py ubuntu@13.207.194.210:/tmp/cloud-test-diagnostic.py
