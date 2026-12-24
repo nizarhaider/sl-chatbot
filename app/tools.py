@@ -231,6 +231,7 @@ class CallContext:
     outbound: bool = False
     connection_id: str = ""
     peer_jid: str = ""
+    cloud: bool = False
 
 
 def matching_cancel_orders(rows, reference):
@@ -1027,7 +1028,7 @@ class DatabaseTools:
             return None
         if os.environ.get("CLOUD_TEST_MODE") == "1" and not context.connection_id:
             return None
-        if context.connection_id:
+        if context.connection_id and not context.cloud:
             peer = context.peer_jid.split("@", 1)[0]
             if not re.fullmatch(r"\d{6,20}@(lid|s\.whatsapp\.net)", context.peer_jid):
                 return None
@@ -1252,7 +1253,7 @@ class DatabaseTools:
             return await asyncio.to_thread(self._execute, name, arguments, context, config)
         if name == "send_whatsapp_message":
             message = str(arguments.get("message", ""))[:4000]
-            if context.connection_id:
+            if context.connection_id and not context.cloud:
                 sent = await whatsapp_api.send_linked_text(context.connection_id, context.peer_jid, message)
                 message_id = None
             else:
@@ -1266,7 +1267,7 @@ class DatabaseTools:
                 message,
                 "sent" if sent else "failed",
                 message_id,
-                source="linked_device" if context.connection_id else "cloud_api",
+                source="linked_device" if context.connection_id and not context.cloud else "cloud_api",
             )
             return {"ok": sent}
         if name == "send_product_image":
@@ -1281,7 +1282,7 @@ class DatabaseTools:
             image = await asyncio.to_thread(load_image)
             if not image:
                 return {"ok": False, "error": "The requested image is unavailable."}
-            sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, "", bytes(image["image"]), image["image_type"] or "image/jpeg", context.connection_id)
+            sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, "", bytes(image["image"]), image["image_type"] or "image/jpeg", "" if context.cloud else context.connection_id)
             return {"ok": sent}
         try:
             if name == "search_products":
@@ -1406,7 +1407,7 @@ class DatabaseTools:
             caption = str(arguments.get("caption") or "").strip() or product_share_caption(product["name"], product["price"], product.get("regular_price"), product["currency"], product["description"], product_url, bool(arguments.get("brief")), product["variant_price_summary"])
             sent_urls = []
             for index, row in enumerate(images):
-                ok = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", bytes(row["image"]), row.get("content_type", "image/jpeg"), context.connection_id)
+                ok = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", bytes(row["image"]), row.get("content_type", "image/jpeg"), "" if context.cloud else context.connection_id)
                 if not ok:
                     break
                 sent_urls.append(row["url"])
@@ -1441,7 +1442,7 @@ class DatabaseTools:
                 if item.get("website_id"):
                     await self.live_product_stock(website, item)
                 caption = str(arguments.get("caption") or "").strip() or product_share_caption(item["name"], item["price"], item.get("regular_price"), item["currency"], item["description"], product_url, bool(arguments.get("brief")), item.get("variant_price_summary", ""))
-                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, "" if context.cloud else context.connection_id)
                 return {"ok": sent, "product": item["name"] if sent else None, "url": product_url if sent else ""}
             except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
                 return {"ok": False, "error": "The website photo could not be sent."}
@@ -1486,10 +1487,10 @@ class DatabaseTools:
                 if not selected:
                     return {"ok": False, "code": "view_unavailable"}
                 _, content, content_type = gallery[selected[0]]
-                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, "" if context.cloud else context.connection_id)
                 return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
             if not arguments.get("all_views"):
-                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, "" if context.cloud else context.connection_id)
                 return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
             urls = product.get("website_images")
             urls = list(dict.fromkeys(url for url in (urls if isinstance(urls, list) else []) if url))[:8]
@@ -1497,7 +1498,7 @@ class DatabaseTools:
                 urls = [product.get("website_image_url", "")]
             urls = [url for url in urls if url]
             if not urls:
-                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, context.connection_id)
+                sent = await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption, content, content_type, "" if context.cloud else context.connection_id)
                 return {"ok": sent, "product": product["name"] if sent else None, "url": product_url if sent else ""}
             sent_count = 0
             gallery = []
@@ -1512,7 +1513,7 @@ class DatabaseTools:
             gallery = gallery[:4]
             expected_count = len(gallery)
             for index, (_, data, image_type) in enumerate(gallery):
-                sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, context.connection_id))
+                sent_count += bool(await whatsapp_api.send_image_message(context.peer_jid or context.caller_phone, caption if index == 0 else "", data, image_type, "" if context.cloud else context.connection_id))
             sent = sent_count == expected_count and sent_count > 0
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError):
             sent = False
