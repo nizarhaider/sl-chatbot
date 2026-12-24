@@ -1843,7 +1843,7 @@ def create_bridge_app():
                 if not reply:
                     reply = 'I could not confirm current stock for the requested item.'
                 localize_reply = True
-            if reply and (localize_reply or isavra):
+            if reply and localize_reply:
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
             elapsed_ms = (time.perf_counter() - started) * 1000
             if elapsed_ms > 10000:

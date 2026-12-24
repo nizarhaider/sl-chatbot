@@ -6,11 +6,14 @@ import json
 import logging
 import os
 import re
+import time
 from contextlib import asynccontextmanager
 from urllib.parse import urlparse
 
 import httpx
+import psycopg
 from fastapi import FastAPI, HTTPException, Request, Response
+from psycopg.types.json import Jsonb
 
 from app.config import GRAPH_API_VERSION
 from app.server import create_bridge_app
@@ -71,6 +74,11 @@ def initialize_test_chat_state(phones):
             last_reset_at timestamptz,
             primary key (connection_id, contact_phone)
         )''')
+        db.execute('''alter table portal_test_events
+            add column if not exists payload jsonb,
+            add column if not exists created_at timestamptz not null default now(),
+            add column if not exists available_at timestamptz not null default now(),
+            add column if not exists attempts integer not null default 0''')
     connection_id = configured_test_connection()
     with connection() as db:
         if phones is not None:
@@ -116,7 +124,7 @@ def set_test_chat_manual(connection_id, phone, manual):
 
 def mark_interrupted():
     with connection() as db:
-        db.execute("update portal_test_events set status='interrupted' where status='processing'")
+        db.execute("update portal_test_events set status='interrupted',payload=null where status='processing'")
 
 
 @asynccontextmanager
@@ -127,8 +135,14 @@ async def lifespan(app):
     await asyncio.to_thread(mark_interrupted)
     app.state.bridge = create_bridge_app()
     app.state.locks = {}
+    app.state.wake = asyncio.Event()
     async with app.state.bridge.router.lifespan_context(app.state.bridge):
-        yield
+        worker = asyncio.create_task(process_queue(app))
+        try:
+            yield
+        finally:
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
 
 
 app = FastAPI(lifespan=lifespan)
@@ -225,29 +239,114 @@ async def media_bytes(media_id):
             return bytes(chunks)
 
 
-def reserve_message(phone, message_id, text):
+def queue_message(phone, message_id, text, media_id, provider_time):
     with connection() as db:
+        marker = db.execute('select token from portal_test_environment limit 1').fetchone()
+        if not marker or not hmac.compare_digest(marker['token'], os.environ['CLOUD_TEST_ENV_TOKEN']):
+            raise RuntimeError('Cloud test database marker is missing or invalid')
         links = db.execute('''select l.id::text,l.customer_id::text,l.agent_id::text from portal_test_config t
             join portal_whatsapp_links l on l.id=t.connection_id
             join portal_agents a on a.id=l.agent_id and a.customer_id=l.customer_id
             where l.enabled and l.message_replies_enabled and a.status<>'archived' ''').fetchall()
         if len(links) != 1:
-            logger.error('Test inbound requires exactly one enabled test connection')
-            return None
+            raise RuntimeError('Exactly one enabled test connection is required')
         link = links[0]
-        event = db.execute("insert into portal_test_events(provider_message_id,status) values(%s,'processing') on conflict(provider_message_id) do update set status='processing' where portal_test_events.status='retryable' returning provider_message_id", (message_id,)).fetchone()
-        if not event:
-            logger.warning('Test message already recorded; inspect its status before any retry')
-            return None
-        db.execute('''insert into portal_messages(customer_id,agent_id,connection_id,contact_phone,direction,body,status,source,provider_message_id)
-            values(%s,%s,%s,%s,'inbound',%s,'received','cloud_api',%s) on conflict do nothing returning id''',
-            (link['customer_id'], link['agent_id'], link['id'], phone, text, message_id)).fetchone()
-        return link
+        payload = {'phone': phone, 'text': text, 'media_id': media_id, 'provider_time': provider_time, 'link': link}
+        db.execute('''insert into portal_test_events(provider_message_id,status,payload)
+            values(%s,'queued',%s) on conflict(provider_message_id) do update set
+            status='queued',payload=excluded.payload,available_at=now()
+            where portal_test_events.status='retryable' ''', (message_id, Jsonb(payload)))
 
 
-def mark_event(message_id, status):
+def claim_message():
     with connection() as db:
-        db.execute('update portal_test_events set status=%s where provider_message_id=%s', (status, message_id))
+        event = db.execute('''update portal_test_events set status='processing',attempts=attempts+1
+            where provider_message_id=(select provider_message_id from portal_test_events
+                where status='queued' and available_at<=now() order by created_at
+                for update skip locked limit 1)
+            returning provider_message_id,payload,attempts,created_at''').fetchone()
+        if event:
+            payload = event['payload']
+            link = payload['link']
+            db.execute('''insert into portal_messages(customer_id,agent_id,connection_id,contact_phone,direction,body,status,source,provider_message_id,created_at)
+                values(%s,%s,%s,%s,'inbound',%s,'received','cloud_api',%s,%s) on conflict do nothing''',
+                (link['customer_id'], link['agent_id'], link['id'], payload['phone'], payload['text'], event['provider_message_id'], event['created_at']))
+        return event
+
+
+def finish_message(message_id, status):
+    with connection() as db:
+        db.execute('''update portal_test_events set status=%s,
+            payload=case when %s='queued' then payload else null end,
+            available_at=now()+interval '2 seconds' where provider_message_id=%s''',
+            (status, status, message_id))
+
+
+async def process_message(app, event):
+    payload = event['payload']
+    message_id = event['provider_message_id']
+    phone, text, link = payload['phone'], payload['text'], payload['link']
+    delivery_state = {'attempted': False}
+    bridge_started = False
+    try:
+        if await asyncio.to_thread(configured_test_connection) != link['id'] or (app.state.allowed is not None and phone not in app.state.allowed):
+            await asyncio.to_thread(finish_message, message_id, 'interrupted')
+            return
+        lock = app.state.locks.setdefault(phone, asyncio.Lock())
+        async with lock:
+            image = await media_bytes(payload['media_id']) if payload['media_id'] else b''
+            manual_cancel_only = await asyncio.to_thread(test_chat_state, link['id'], phone)
+            if manual_cancel_only and image:
+                await asyncio.to_thread(finish_message, message_id, 'completed')
+                return
+            recipient_token = test_reply_recipient.set(phone)
+            delivery_token = test_delivery_state.set(delivery_state)
+            try:
+                request = {'connection': link['id'], 'peer': phone, 'recipient': phone + '@s.whatsapp.net', 'sender_phone': phone,
+                    'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false',
+                    'manual_cancel_only': manual_cancel_only}
+                if image:
+                    request['image'] = base64.b64encode(image).decode()
+                async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app.state.bridge), base_url='http://test') as client:
+                    bridge_started = True
+                    response = await client.post('/message', json=request, headers={'Authorization': 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']}, timeout=150)
+                    response.raise_for_status()
+                result = response.json()
+                if result.get('manual_handover'):
+                    await asyncio.to_thread(set_test_chat_manual, link['id'], phone, True)
+                reply = result.get('reply', '').strip()
+                if reply:
+                    sent = await whatsapp_api.send_text_message(phone, reply)
+                    if not sent:
+                        raise RuntimeError('Test reply could not be sent')
+                    await DatabaseTools().record_message(link['customer_id'], link['agent_id'], link['id'], phone, reply, 'sent', sent, message_id, source='cloud_api')
+                await asyncio.to_thread(finish_message, message_id, 'completed')
+                provider_time = payload.get('provider_time')
+                logger.info('Test reply completed: queue %.1fs, provider age %s', time.time() - event['created_at'].timestamp(),
+                    f'{time.time() - provider_time:.1f}s' if provider_time else 'unknown')
+            finally:
+                test_delivery_state.reset(delivery_token)
+                test_reply_recipient.reset(recipient_token)
+    except Exception:
+        status = 'ambiguous' if bridge_started or delivery_state['attempted'] else 'queued' if event['attempts'] < 3 else 'interrupted'
+        logger.exception('Test message failed with status %s', status)
+        await asyncio.to_thread(finish_message, message_id, status)
+
+
+async def process_queue(app):
+    while True:
+        app.state.wake.clear()
+        try:
+            event = await asyncio.to_thread(claim_message)
+            if event:
+                await process_message(app, event)
+                continue
+        except (psycopg.Error, OSError, RuntimeError):
+            logger.exception('Test queue unavailable')
+        try:
+            await asyncio.wait_for(app.state.wake.wait(), timeout=1)
+        except TimeoutError:
+            pass
 
 
 @app.post('/webhook')
@@ -256,7 +355,6 @@ async def webhook(request: Request):
     signature = 'sha256=' + hmac.new(os.environ['WHATSAPP_APP_SECRET'].encode(), body, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(signature, request.headers.get('x-hub-signature-256', '')):
         raise HTTPException(403)
-    await asyncio.to_thread(check_marker)
     data = json.loads(body)
     if data.get('object') != 'whatsapp_business_account':
         raise HTTPException(400)
@@ -275,46 +373,10 @@ async def webhook(request: Request):
                 text = ((message.get('text') or {}).get('body') or '') if kind == 'text' else ((message.get('image') or {}).get('caption') or '[Photo attached]')
                 if not isinstance(text, str) or not text.strip() or len(text) > 4000:
                     continue
-                lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
-                async with lock:
-                    image = await media_bytes((message.get('image') or {}).get('id', '')) if kind == 'image' else b''
-                    link = await asyncio.to_thread(reserve_message, phone, message_id, text)
-                    if not link:
-                        continue
-                    manual_cancel_only = await asyncio.to_thread(test_chat_state, link['id'], phone)
-                    if manual_cancel_only and kind != 'text':
-                        await asyncio.to_thread(mark_event, message_id, 'completed')
-                        continue
-                    recipient_token = test_reply_recipient.set(phone)
-                    delivery_state = {'attempted': False}
-                    delivery_token = test_delivery_state.set(delivery_state)
-                    try:
-                        recipient = phone + '@s.whatsapp.net'
-                        payload = {'connection': link['id'], 'peer': phone, 'recipient': recipient, 'sender_phone': phone,
-                            'message_id': message_id, 'text': text, 'image_attached': str(bool(image)).lower(), 'audio_attached': 'false',
-                            'manual_cancel_only': manual_cancel_only}
-                        if image:
-                            payload['image'] = base64.b64encode(image).decode()
-                        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=request.app.state.bridge), base_url='http://test') as client:
-                            response = await client.post('/message', json=payload, headers={'Authorization': 'Bearer ' + os.environ['LINKED_BRIDGE_SECRET']}, timeout=150)
-                            response.raise_for_status()
-                        result = response.json()
-                        reply = result.get('reply', '').strip()
-                        if result.get('manual_handover'):
-                            await asyncio.to_thread(set_test_chat_manual, link['id'], phone, True)
-                        if reply:
-                            sent = await whatsapp_api.send_text_message(phone, reply)
-                            if not sent:
-                                raise RuntimeError('Test reply could not be sent')
-                            if sent:
-                                await DatabaseTools().record_message(link['customer_id'], link['agent_id'], link['id'], phone, reply, 'sent', sent, message_id, source='cloud_api')
-                        await asyncio.to_thread(mark_event, message_id, 'completed')
-                    except Exception:
-                        status = 'ambiguous' if delivery_state['attempted'] else 'retryable'
-                        await asyncio.to_thread(mark_event, message_id, status)
-                        logger.exception('Test message failed with status %s', status)
-                        raise
-                    finally:
-                        test_delivery_state.reset(delivery_token)
-                        test_reply_recipient.reset(recipient_token)
+                media_id = str((message.get('image') or {}).get('id', '')) if kind == 'image' else ''
+                if kind == 'image' and not re.fullmatch(r'\d+', media_id):
+                    continue
+                timestamp = str(message.get('timestamp', ''))
+                await asyncio.to_thread(queue_message, phone, message_id, text, media_id, int(timestamp) if timestamp.isdigit() else None)
+                request.app.state.wake.set()
     return Response('EVENT_RECEIVED')
