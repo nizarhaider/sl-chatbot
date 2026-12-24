@@ -359,12 +359,12 @@ def variant_stock_fallback(text, products, history, offer_order=True, include_pr
     return f'Size {size} is ' + ('in stock' + availability if available else 'out of stock') + f' for {name}.' + ((' Would you like to place an order?' if offer_order else '') if available else ' Would you like to try another size?') + price_text
 
 
-async def localize_chat_reply(client, reply, history, text):
+async def localize_chat_reply(client, reply, history, text, language=None):
     context = '\n'.join(item['text'] for item in [item for item in history if item['role'] == 'user'][-4:]) + '\n' + text
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('CHAT_MODEL', 'gemini-3.8-flash'),
-            contents=['Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + '\nReply:\n' + reply],
+            contents=['Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + ('\nUse this language and script for the entire reply: ' + language if language else '') + '\nReply:\n' + reply],
             config=genai.types.GenerateContentConfig(max_output_tokens=1024, thinking_config=genai.types.ThinkingConfig(thinking_level='low')),
         )
         translated = str(result.text or '').strip()
@@ -1426,6 +1426,7 @@ def create_bridge_app():
             instructions.append('When the latest message asks to cancel an order, use cancel_order instead of creating a ticket or replying to an earlier topic. Pass only the order reference or item the customer supplied. If the action finds no or multiple matching open orders, ask for the item or reference it needs; claim cancellation only after the tool succeeds.')
         instructions.append('Enabled tool capabilities for this chat: ' + json.dumps(available_tools, ensure_ascii=False) + '. Treat this as the complete list of actions the agent can perform. Set business_action_requested true when the customer asks the business to perform an operational action or change, rather than provide information. Set business_action_tool to the exact enabled non-ticket tool that performs that request, or an empty string if no such tool exists. For cancel_order, put only the order reference or item description the customer supplied in business_action_order_reference; leave it empty if none was supplied. Never ticket an action that a listed tool can execute. Never use create_ticket as the requested action tool. Set business_action_status to supported only when that named tool can perform the request, needs_customer_input only when the customer must provide details for a supported action, team_followup when the required action is absent, and not_applicable only when no business action was requested. For team_followup, create a ticket with the request and available context if create_ticket is enabled. Do not claim an outcome for an action before its tool succeeds.')
         instructions.append('Follow the language and script of the most recent substantive customer messages, including romanized Sinhala or Tamil. Older messages must not override it. Short replies, product names, numbers and English loanwords alone do not mean the customer switched to English. Return JSON with reply, media_request, product_photo, product_photo_intent, product_photo_color, product_photo_count, product_photo_all_views, and knowledge_image. Set product_photo_color only when the customer clearly requests a color shown in verified photo metadata; map names only when metadata confirms them. Set product_photo_intent to more only for additional views of the same shared product, similar only for different products, and single for a normal/repeated photo request. When a size chart is requested, set knowledge_image to the exact name of the referenced image document if applicable. If no applicable chart exists for the referenced product, explain that clearly in the customer’s language and do not claim it was sent. If the customer also currently asks about a product, answer that question briefly. Do not repeat the chart offer when it has been explicitly requested. Do not provide a chart link or measurements in place of the image.')
+        instructions.append('Choose reply_language from the latest substantive customer message, including romanized Sinhala or Tamil. Keep all reply text and photo captions in that one language and script. Product names, prices and codes may remain as written. A short acknowledgement inherits the previous customer language.')
         references_ms = (time.perf_counter() - started) * 1000
         key = f'{connection_id}:{peer}'
         lock = chat_locks.setdefault(key, asyncio.Lock())
@@ -1435,6 +1436,7 @@ def create_bridge_app():
             contents.append({'role': 'user', 'parts': [{'text': text[:4000]}]})
             model_started = time.perf_counter()
             localize_reply = False
+            reply_language = None
             try:
                 result = None
                 model = os.environ.get('CHAT_MODEL', 'gemini-3.8-flash')
@@ -1445,11 +1447,12 @@ def create_bridge_app():
                             system_instruction='\n\n'.join(part for part in instructions if part),
                             max_output_tokens=2048,
                             response_mime_type='application/json',
-                            response_json_schema={'type': 'object', 'properties': {'business_fact_status': {'type': 'string', 'enum': ['verified', 'needs_customer_input', 'team_followup', 'not_applicable']}, 'business_action_requested': {'type': 'boolean'}, 'business_action_tool': {'type': 'string'}, 'business_action_status': {'type': 'string', 'enum': ['supported', 'needs_customer_input', 'team_followup', 'not_applicable']}, 'business_action_order_reference': {'type': 'string'}, 'ticket': {'type': 'object', 'properties': {'create': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'subject': {'type': 'string'}, 'description': {'type': 'string'}}, 'required': ['create', 'customer_name', 'subject', 'description']}, 'selected_payment_method': {'type': 'string'}, 'order_confirmation': {'type': 'boolean'}, 'order_fulfillment': {'type': 'string', 'enum': ['pickup', 'delivery', 'unknown']}, 'reply': {'type': 'string'}, 'media_request': {'type': 'string', 'enum': ['none', 'product_photos', 'size_chart', 'both']}, 'product_photo': {'type': 'string'}, 'product_photo_intent': {'type': 'string', 'enum': ['single', 'more', 'similar']}, 'product_photo_color': {'type': 'string'}, 'product_photo_count': {'type': 'integer'}, 'product_photo_all_views': {'type': 'boolean'}, 'product_photo_view': {'type': 'string', 'enum': ['any', 'front', 'back']}, 'knowledge_image': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'address_needs_followup': {'type': 'boolean'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply', 'media_request', 'product_photo', 'product_photo_intent', 'product_photo_color', 'product_photo_count', 'product_photo_all_views', 'product_photo_view', 'knowledge_image', 'selected_payment_method', 'order_confirmation', 'order_fulfillment', 'ticket', 'business_fact_status', 'business_action_requested', 'business_action_tool', 'business_action_status', 'business_action_order_reference']},
+                            response_json_schema={'type': 'object', 'properties': {'business_fact_status': {'type': 'string', 'enum': ['verified', 'needs_customer_input', 'team_followup', 'not_applicable']}, 'business_action_requested': {'type': 'boolean'}, 'business_action_tool': {'type': 'string'}, 'business_action_status': {'type': 'string', 'enum': ['supported', 'needs_customer_input', 'team_followup', 'not_applicable']}, 'business_action_order_reference': {'type': 'string'}, 'ticket': {'type': 'object', 'properties': {'create': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'subject': {'type': 'string'}, 'description': {'type': 'string'}}, 'required': ['create', 'customer_name', 'subject', 'description']}, 'selected_payment_method': {'type': 'string'}, 'order_confirmation': {'type': 'boolean'}, 'order_fulfillment': {'type': 'string', 'enum': ['pickup', 'delivery', 'unknown']}, 'reply_language': {'type': 'string', 'enum': ['English', 'Sinhala script', 'romanized Sinhala', 'Tamil script', 'romanized Tamil']}, 'reply': {'type': 'string'}, 'media_request': {'type': 'string', 'enum': ['none', 'product_photos', 'size_chart', 'both']}, 'product_photo': {'type': 'string'}, 'product_photo_intent': {'type': 'string', 'enum': ['single', 'more', 'similar']}, 'product_photo_color': {'type': 'string'}, 'product_photo_count': {'type': 'integer'}, 'product_photo_all_views': {'type': 'boolean'}, 'product_photo_view': {'type': 'string', 'enum': ['any', 'front', 'back']}, 'knowledge_image': {'type': 'string'}, 'order': {'type': 'object', 'properties': {'confirmed': {'type': 'boolean'}, 'customer_name': {'type': 'string'}, 'customer_phone': {'type': 'string'}, 'payment_method': {'type': 'string'}, 'delivery_method': {'type': 'string'}, 'delivery_address': {'type': 'string'}, 'address_needs_followup': {'type': 'boolean'}, 'notes': {'type': 'string'}, 'items': {'type': 'array', 'items': {'type': 'object', 'properties': {'name': {'type': 'string'}, 'quantity': {'type': 'integer', 'default': 1}, 'details': {'type': 'string'}}, 'required': ['name']}}}, 'required': ['confirmed', 'items']}}, 'required': ['reply_language', 'reply', 'media_request', 'product_photo', 'product_photo_intent', 'product_photo_color', 'product_photo_count', 'product_photo_all_views', 'product_photo_view', 'knowledge_image', 'selected_payment_method', 'order_confirmation', 'order_fulfillment', 'ticket', 'business_fact_status', 'business_action_requested', 'business_action_tool', 'business_action_status', 'business_action_order_reference']},
                             thinking_config=genai.types.ThinkingConfig(thinking_level='low'),
                         ),
                 )
                 response = json.loads(result.text or '{}')
+                reply_language = response.get('reply_language')
                 reply = str(response.get('reply', '')).strip()
                 ticket_result = None
                 ticket_data = response.get('ticket') or {}
@@ -1469,15 +1472,15 @@ def create_bridge_app():
                                 async with httpx.AsyncClient(timeout=30) as client:
                                     notice = await client.post('https://portal.serendibai.lk/api/order-cancellation-notification', headers={'Authorization': f'Bearer {secret}'}, json={'order_id': cancellation['order']['id']})
                                     notice.raise_for_status()
-                            reply = await localize_chat_reply(request.app.state.chat_client, 'Your order has been cancelled.', history, text)
+                            reply = await localize_chat_reply(request.app.state.chat_client, 'Your order has been cancelled.', history, text, reply_language)
                         except httpx.HTTPError:
                             logger.exception('Order cancellation notification failed')
-                            reply = await localize_chat_reply(request.app.state.chat_client, 'Your order has been cancelled. I could not notify the team just now, so they may need to check the order update.', history, text)
+                            reply = await localize_chat_reply(request.app.state.chat_client, 'Your order has been cancelled. I could not notify the team just now, so they may need to check the order update.', history, text, reply_language)
                     elif cancellation.get('code') == 'order_reference_required':
                         options = '; '.join(', '.join(order['items']) + ' (' + order['date'] + ')' for order in cancellation.get('orders', []))
-                        reply = await localize_chat_reply(request.app.state.chat_client, f'I found more than one open order. Which one would you like me to cancel? {options}', history, text)
+                        reply = await localize_chat_reply(request.app.state.chat_client, f'I found more than one open order. Which one would you like me to cancel? {options}', history, text, reply_language)
                     else:
-                        reply = await localize_chat_reply(request.app.state.chat_client, 'I could not match that to an open order. Could you share the item or order reference?', history, text)
+                        reply = await localize_chat_reply(request.app.state.chat_client, 'I could not match that to an open order. Could you share the item or order reference?', history, text, reply_language)
                 if response.get('business_action_requested') is True and (action_tool not in available_tools or action_tool == 'create_ticket'):
                     action_status = 'team_followup'
                 ticket_data['create'] = not cancellation_requested and (ticket_data.get('create') is True or fact_status == 'team_followup' or action_status == 'team_followup')
@@ -1498,12 +1501,12 @@ def create_bridge_app():
                             logger.exception('Ticket notification failed')
                             ticket_result = {'ok': False}
                     if ticket_result.get('ok'):
-                        reply = await localize_chat_reply(request.app.state.chat_client, 'I have shared your question with the team through a support ticket. They will follow up with you.', history, text)
+                        reply = await localize_chat_reply(request.app.state.chat_client, 'I have shared your question with the team through a support ticket. They will follow up with you.', history, text, reply_language)
                         response.update(media_request='none', product_photo='', product_photo_intent='single', product_photo_color='', product_photo_all_views=False, product_photo_view='any', knowledge_image='', order_confirmation=False)
                     else:
-                        reply = await localize_chat_reply(request.app.state.chat_client, 'I saved your question, but the team could not be notified just now. Please try again shortly.', history, text)
+                        reply = await localize_chat_reply(request.app.state.chat_client, 'I saved your question, but the team could not be notified just now. Please try again shortly.', history, text, reply_language)
                 elif ticket_data.get('create') and not can_create_ticket:
-                    reply = await localize_chat_reply(request.app.state.chat_client, 'I cannot submit a team request from this chat. I cannot confirm that information.', history, text)
+                    reply = await localize_chat_reply(request.app.state.chat_client, 'I cannot submit a team request from this chat. I cannot confirm that information.', history, text, reply_language)
                 media_request = response.get('media_request', 'none')
                 product_photo = str(response.get('product_photo', ''))
                 knowledge_image = str(response.get('knowledge_image', ''))
@@ -1516,7 +1519,7 @@ def create_bridge_app():
                 exact_photo = next((p['name'] for p in products if p.get('name', '').casefold() == product_photo.casefold() and p.get('image_available')), '')
                 product_photo = exact_photo if not has_image and media_request in ('product_photos', 'both') else ''
                 if not has_image and media_request in ('product_photos', 'both') and response.get('product_photo') and not exact_photo:
-                    reply = await localize_chat_reply(request.app.state.chat_client, 'I could not verify a photo for the requested item.', history, text)
+                    reply = await localize_chat_reply(request.app.state.chat_client, 'I could not verify a photo for the requested item.', history, text, reply_language)
                     media_request = 'size_chart' if media_request == 'both' else 'none'
                 if product_photo_intent == 'similar' and not has_image:
                     seed = next((item for item in products if item.get('name') == product_photo), None)
@@ -1564,7 +1567,7 @@ def create_bridge_app():
                 finish = result.candidates[0].finish_reason if result and result.candidates else None
                 logger.warning('WhatsApp text response failed after %.0f ms: %s (finish: %s)', (time.perf_counter() - model_started) * 1000, type(error).__name__, finish)
                 reply = variant_stock_fallback(text, selected, history) or 'Sorry, I could not check that just now. Please send your question again.'
-                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
+                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
                 return {'reply': reply, 'transcription': transcription}
             order = None if chart_requested or product_photo or response.get('order_confirmation') is not True else response.get('order')
             manual_handover = False
@@ -1748,6 +1751,9 @@ def create_bridge_app():
                         logger.exception('Knowledge image delivery failed')
                         reply = 'Sorry, I could not send that image just now.'
                         localize_reply = True
+            if isavra and reply and reply_language and reply_language != 'English':
+                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
+                localize_reply = False
             if photo_options and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 try:
                     if await chat_is_manual(connection_id, recipient, secret):
@@ -1755,7 +1761,7 @@ def create_bridge_app():
                     photo_context = CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id)
                     photo_results = []
                     if photo_preface:
-                        reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
+                        reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
                         if not await whatsapp_api.send_linked_text(connection_id, recipient, reply):
                             return {'reply': reply, 'transcription': transcription}
                         await tools.record_message(link['customer_id'], link['agent_id'], connection_id, peer, reply, 'sent', 'photo-preface:' + message_id, message_id, source='linked_device')
@@ -1769,8 +1775,7 @@ def create_bridge_app():
                         all_views = bool(image_assessment['matches'] and name in image_assessment['matches'] and (product_photo_all_views or response.get('product_photo_intent') == 'more' or photo_count > 1))
                         requested_view = response.get('product_photo_view', 'any')
                         photo_args = {'product_id': candidate.get('product_id') or candidate.get('id'), 'product_name': name, 'image_url': '' if all_views or requested_view != 'any' or product_photo_color else photo_url, 'all_views': all_views, 'count': photo_count if all_views else 1, 'view': requested_view, 'color': product_photo_color if name == product_photo or name in image_assessment['matches'] else ''}
-                        if single_photo_reply:
-                            photo_args['caption'] = reply
+                        photo_args['caption'] = reply if single_photo_reply else name
                         photo_results.append(await tools.send_product_image(photo_args, photo_context))
                     sent_count = sum(bool(result.get('ok')) for result in photo_results)
                     for sent in photo_results:
@@ -1821,8 +1826,7 @@ def create_bridge_app():
                     image_args['image_url'] = '' if gallery or product_photo_color or image_args['view'] != 'any' else image_url
                     if product_photo_intent == 'more':
                         image_args['exclude_urls'] = [url.strip() for previous in previous_photos for urls in [re.search(r'image URLs: ([^\]]+)', previous)] if urls for url in urls.group(1).split(',') if url.strip()]
-                    if reply:
-                        image_args['caption'] = reply
+                    image_args['caption'] = reply or product_photo
                     caption_sent = bool(reply)
                     sent = await tools.send_product_image(image_args, CallContext(call_id='', caller_phone=recipient, customer_id=link['customer_id'], connection_id=connection_id))
                     if not sent['ok']:
@@ -1859,7 +1863,7 @@ def create_bridge_app():
                         reply = f'{reply}\n{details}\nPlease send the payment receipt here.'.strip()
                         localize_reply = True
             if reply and localize_reply:
-                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
+                reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
             elapsed_ms = (time.perf_counter() - started) * 1000
             if elapsed_ms > 10000:
                 logger.warning('Slow WhatsApp reply: total %.0f ms, setup %.0f ms, lock wait %.0f ms, model %.0f ms, remaining %.0f ms', elapsed_ms, references_ms, lock_wait_ms, model_ms, elapsed_ms - references_ms - lock_wait_ms - model_ms)
