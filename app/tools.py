@@ -555,6 +555,20 @@ class DatabaseTools:
                 return rows
         return await asyncio.to_thread(load)
 
+    async def labeled_product_images(self, customer_id, label):
+        if not label:
+            return []
+        def load():
+            with connection() as db:
+                return db.execute("""select distinct on (p.id) p.id::text as product_id,p.name,p.category,
+                    left(p.description,1000) as description,i.url,0::float as score,false as exact_image,i.metadata
+                    from portal_products p join portal_product_images i on i.product_id=p.id
+                    where p.customer_id=%s and p.status='active'
+                    and trim(regexp_replace(lower(p.name),'[^a-z0-9]+',' ','g')) =
+                        trim(regexp_replace(lower(%s),'[^a-z0-9]+',' ','g'))
+                    order by p.id,i.url""", (customer_id, label)).fetchall()
+        return await asyncio.to_thread(load)
+
     async def photo_products(self, customer_id, product_ids):
         if not product_ids:
             return []

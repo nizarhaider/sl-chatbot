@@ -133,18 +133,21 @@ async def compare_catalogue_images(client, part, candidates, customer_id, text):
         with connection() as db:
             return db.execute("""select p.id::text as product_id,i.url,i.image from portal_product_images i
                 join portal_products p on p.id=i.product_id
-                where p.customer_id=%s and p.status='active' and i.url=any(%s) and i.image is not null""",
-                (customer_id, [item['url'] for item in candidates])).fetchall()
+                where p.customer_id=%s and p.status='active' and p.id=any(%s::uuid[]) and i.image is not null
+                order by i.url""",
+                (customer_id, [item['product_id'] for item in candidates])).fetchall()
     try:
         rows = await asyncio.to_thread(load)
-        images = {(row['product_id'], row['url']): bytes(row['image']) for row in rows}
+        images = {}
+        for row in rows:
+            images.setdefault(row['product_id'], []).append(row)
         compared = set()
         content = [part, 'Compare the customer image with these catalogue images. The customer image may be a crop, screenshot, or different view. Identify the same garment only when distinctive visible details support it; do not confuse similar items or assume matching colour alone is enough. If uncertain or multiple garments match, return an empty product_id. Customer request: ' + text[:1000]]
         for item in candidates:
-            image_data = images.get((item['product_id'], item['url']))
-            if image_data:
+            views = sorted(images.get(item['product_id'], []), key=lambda row: row['url'] != item['url'])[:2]
+            for view in views:
                 try:
-                    with Image.open(BytesIO(image_data)) as image:
+                    with Image.open(BytesIO(bytes(view['image']))) as image:
                         image = ImageOps.exif_transpose(image).convert('RGB')
                         image.thumbnail((768, 768))
                         output = BytesIO()
@@ -177,7 +180,9 @@ async def save_chat_image_context(connection_id, message_id, assessment, text):
     refs = assessment.get('candidate_products', [])
     product_ref = next((item for item in refs if item.get('name') in chosen), None)
     stable_ref = f"; product id: {product_ref.get('product_id')}; image: {product_ref.get('url')}" if product_ref else ''
-    context = f"[Photo attached; visual match: {matches}; similar catalogue options: {similar}{stable_ref}{visual_details}; description: {description}{customer_text}]"
+    label = assessment.get('product_label', '')
+    printed_label = f'; printed label: {label}' if label else ''
+    context = f"[Photo attached; visual match: {matches}; similar catalogue options: {similar}{stable_ref}{visual_details}{printed_label}; description: {description}{customer_text}]"
 
     def save():
         with connection() as db:
@@ -1296,8 +1301,11 @@ def create_bridge_app():
             label = normalized_product_text(image_assessment.get('product_label', ''))
             labeled = [item for item in exact_matches if normalized_product_text(item.get('name', '')) and normalized_product_text(item.get('name', '')) in label]
             exact = labeled[0] if len(labeled) == 1 else exact_matches[0] if len(exact_matches) == 1 else None
-            if not exact and not exact_matches and ranked_products:
-                exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], ranked_products[:1], link['customer_id'], text)
+            if not exact and not exact_matches:
+                labeled_products = await tools.labeled_product_images(link['customer_id'], image_assessment.get('product_label', ''))
+                candidates = {item['product_id']: item for item in [*ranked_products[:6], *labeled_products]}
+                if candidates:
+                    exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], list(candidates.values()), link['customer_id'], text)
             relevant = ([exact] if exact else []) + [item for item in ranked_products if item is not exact and float(item.get('score') or 0) >= 0.80][:5]
             image_assessment.update(matches=[exact['name']] if exact else [], similar_matches=[item['name'] for item in relevant if item is not exact][:4], candidate_products=relevant)
             product_ids = [item['product_id'] for item in relevant]
@@ -1387,7 +1395,7 @@ def create_bridge_app():
         instructions.append('When variant_price_summary is present, state which selected piece or option each price applies to. Never present the lowest parent or set price as the total price for all pieces. If component-level prices are unavailable, say the price depends on the selected piece and do not imply the lowest price covers the full set.')
         if has_image:
             instructions[1] = instructions[1].replace('At the start of a new conversation, briefly introduce what the business offers using its profile or catalogue, then address the message; never assume the target audience. ', '')
-            instructions.append('Only image matches listed under matches are verified exact matches. If matches is empty, do not identify the pictured item, claim stock for it, or treat a similar candidate as the same product. Say you cannot confirm the exact item and ask for its name or a clearer photo. Offer alternatives only when the customer asks for them.')
+            instructions.append('Only image matches listed under matches are verified exact matches. If matches is empty, do not claim stock or treat a similar candidate as the same product. If a printed product label is visible, acknowledge that label and say you cannot verify its catalogue availability. Otherwise ask for the item name or a clearer photo. Offer alternatives only when the customer asks for them.')
             if image_error:
                 instructions.append('The attached photo could not be viewed; ask the customer to describe it.')
             else:
