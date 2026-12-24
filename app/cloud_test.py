@@ -154,8 +154,6 @@ async def reset_session(request: Request):
     if not hmac.compare_digest(request.headers.get('authorization', ''), expected):
         raise HTTPException(401)
     await asyncio.to_thread(check_marker)
-    if request.app.state.allowed is None:
-        raise HTTPException(403, 'A fixed test sender allowlist is required')
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 512:
@@ -166,7 +164,7 @@ async def reset_session(request: Request):
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         raise HTTPException(400, 'Invalid request') from None
     phone = data.get('phone') if isinstance(data, dict) else None
-    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or phone not in request.app.state.allowed:
+    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or (request.app.state.allowed is not None and phone not in request.app.state.allowed):
         raise HTTPException(403, 'Sender is not allowlisted')
     lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
     async with lock:
@@ -185,8 +183,6 @@ async def resume_session(request: Request):
     if not hmac.compare_digest(request.headers.get('authorization', ''), expected):
         raise HTTPException(401)
     await asyncio.to_thread(check_marker)
-    if request.app.state.allowed is None:
-        raise HTTPException(403, 'A fixed test sender allowlist is required')
     body = bytearray()
     async for chunk in request.stream():
         if len(body) + len(chunk) > 512:
@@ -197,7 +193,7 @@ async def resume_session(request: Request):
     except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
         raise HTTPException(400, 'Invalid request') from None
     phone = data.get('phone') if isinstance(data, dict) else None
-    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or phone not in request.app.state.allowed:
+    if not isinstance(phone, str) or not re.fullmatch(r'\d{10,15}', phone) or (request.app.state.allowed is not None and phone not in request.app.state.allowed):
         raise HTTPException(403, 'Sender is not allowlisted')
     lock = request.app.state.locks.setdefault(phone, asyncio.Lock())
     async with lock:
@@ -251,6 +247,8 @@ def queue_message(phone, message_id, text, media_id, provider_time):
         if len(links) != 1:
             raise RuntimeError('Exactly one enabled test connection is required')
         link = links[0]
+        db.execute('''insert into portal_test_chat_state(connection_id,contact_phone)
+            values(%s,%s) on conflict(connection_id,contact_phone) do nothing''', (link['id'], phone))
         payload = {'phone': phone, 'text': text, 'media_id': media_id, 'provider_time': provider_time, 'link': link}
         db.execute('''insert into portal_test_events(provider_message_id,status,payload)
             values(%s,'queued',%s) on conflict(provider_message_id) do update set
