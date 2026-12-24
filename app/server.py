@@ -103,6 +103,21 @@ def unverified_photo_stock_reply(matches, products):
     return ''
 
 
+def verified_photo_stock_reply(matches, products):
+    product = next((p for p in products if matches and p['name'] == matches[0]), None)
+    if not product:
+        return ''
+    variants = product.get('variant_stock') or []
+    if product.get('website_in_stock') is False or (product.get('stock') is not None and product['stock'] <= 0) or (variants and all(v.get('in_stock') is False for v in variants)):
+        return f"{product['name']} is currently out of stock."
+    if product.get('website_in_stock') is True or (product.get('stock') is not None and product['stock'] > 0) or any(v.get('in_stock') is True for v in variants):
+        caption = photo_stock_caption(product, False)
+        if ' In-stock sizes:' in caption:
+            return caption
+        return f"Yes, {product['name']} is in stock. I cannot confirm the available sizes right now."
+    return ''
+
+
 async def chat_is_manual(connection_id, recipient, secret):
     if os.environ.get('CLOUD_TEST_MODE') == '1':
         phone = str(recipient).split('@', 1)[0]
@@ -1404,9 +1419,11 @@ def create_bridge_app():
         recent_customer_context = ' '.join(item['text'] for item in history[-6:] if item['role'] == 'user')
         search_context = '\n'.join(item['text'] for item in history[-6:]) + '\n' + text + '\n' + image_assessment['description'] + ' ' + image_assessment['keywords'] + ' ' + ' '.join(image_product_names)
         stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text + ' ' + recent_customer_context, re.IGNORECASE))
-        photo_stock_question = stock_request or bool(re.search(r'^\s*(?:do you (?:have|stock)|have(?: you)?(?: got)?|got)\b', text, re.IGNORECASE))
-        if has_image and image_assessment['matches'] and photo_stock_question:
-            reply = unverified_photo_stock_reply(image_assessment['matches'], image_assessment.get('photo_products', []))
+        photo_stock_question = stock_request or bool(re.search(r'^\s*(?:do you (?:have|stock)|have(?: you)?(?: got)?|got)\b|\b(?:have|got)\b[^?]*\?', text, re.IGNORECASE))
+        photo_requested = bool(re.search(r'\b(?:photos?|pictures?|images?|pics?|similar|alternatives)\b', text, re.IGNORECASE))
+        if has_image and image_assessment['matches'] and photo_stock_question and not photo_requested:
+            products = image_assessment.get('photo_products', [])
+            reply = verified_photo_stock_reply(image_assessment['matches'], products) or unverified_photo_stock_reply(image_assessment['matches'], products)
             if reply:
                 localized = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': localized if image_assessment['matches'][0] in localized else reply, 'transcription': transcription}

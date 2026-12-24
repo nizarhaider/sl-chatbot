@@ -69,8 +69,15 @@ type manager struct {
 	mu            sync.Mutex
 	sessions      map[string]*linkedSession
 	chatQueues    map[string]chan struct{}
-	pendingPhotos map[string]chan *events.Message
+	pendingPhotos map[string]*pendingPhoto
 }
+
+type pendingPhoto struct {
+	next  chan *events.Message
+	image bool
+}
+
+var photoReference = regexp.MustCompile(`(?i)\b(this|that|these|meka|eka|idhu|ithu)\b`)
 
 type linkedSession struct {
 	labelMu     sync.Mutex
@@ -169,16 +176,22 @@ func (m *manager) run(ctx context.Context, id string) {
 			if !event.Info.IsGroup && !event.Info.IsNewsletterStatus {
 				key := id + ":" + event.Info.Chat.ToNonAD().String()
 				m.mu.Lock()
-				if pending := m.pendingPhotos[key]; pending != nil && !event.Info.IsFromMe && event.Message != nil && (event.Message.GetConversation() != "" || event.Message.GetExtendedTextMessage() != nil) {
+				if pending := m.pendingPhotos[key]; pending != nil && !event.Info.IsFromMe && event.Message != nil && ((pending.image && (event.Message.GetConversation() != "" || event.Message.GetExtendedTextMessage() != nil)) || (!pending.image && event.Message.GetImageMessage() != nil)) {
 					delete(m.pendingPhotos, key)
-					pending <- event
+					pending.next <- event
 					m.mu.Unlock()
 					return
 				}
-				var followup chan *events.Message
+				var followup *pendingPhoto
 				if !event.Info.IsFromMe && event.Message != nil && event.Message.GetImageMessage() != nil && strings.TrimSpace(event.Message.GetImageMessage().GetCaption()) == "" {
-					followup = make(chan *events.Message, 1)
+					followup = &pendingPhoto{next: make(chan *events.Message, 1), image: true}
 					m.pendingPhotos[key] = followup
+				} else if !event.Info.IsFromMe && event.Message != nil && m.pendingPhotos[key] == nil {
+					text := strings.TrimSpace(event.Message.GetConversation() + " " + event.Message.GetExtendedTextMessage().GetText())
+					if len(text) <= 100 && photoReference.MatchString(text) {
+						followup = &pendingPhoto{next: make(chan *events.Message, 1)}
+						m.pendingPhotos[key] = followup
+					}
 				}
 				previous := m.chatQueues[key]
 				done := make(chan struct{})
@@ -198,15 +211,19 @@ func (m *manager) run(ctx context.Context, id string) {
 					}()
 					var next *events.Message
 					if followup != nil {
+						delay := 9 * time.Second
+						if followup.image {
+							delay = 20 * time.Second
+						}
 						select {
-						case next = <-followup:
-						case <-time.After(20 * time.Second):
+						case next = <-followup.next:
+						case <-time.After(delay):
 						case <-ctx.Done():
 						}
 						m.mu.Lock()
 						if next == nil {
 							select {
-							case next = <-followup:
+							case next = <-followup.next:
 							default:
 							}
 						}
@@ -214,6 +231,10 @@ func (m *manager) run(ctx context.Context, id string) {
 							delete(m.pendingPhotos, key)
 						}
 						m.mu.Unlock()
+					}
+					if followup != nil && !followup.image && next != nil {
+						m.replyToMessage(ctx, id, client, next, event)
+						return
 					}
 					m.replyToMessage(ctx, id, client, event, next)
 				}()
@@ -405,7 +426,7 @@ func main() {
 	defer db.Close()
 	store.DeviceProps.Os = proto.String("SerendibAI")
 	store.DeviceProps.PlatformType = waCompanionReg.DeviceProps_CHROME.Enum()
-	m := &manager{db: db, sessions: map[string]*linkedSession{}, chatQueues: map[string]chan struct{}{}, pendingPhotos: map[string]chan *events.Message{}}
+	m := &manager{db: db, sessions: map[string]*linkedSession{}, chatQueues: map[string]chan struct{}{}, pendingPhotos: map[string]*pendingPhoto{}}
 	rows, err := db.Query(ctx, `select id::text from portal_whatsapp_links where enabled`)
 	if err != nil {
 		log.Fatal("Unable to load linked accounts")
