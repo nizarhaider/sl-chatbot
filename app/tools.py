@@ -312,6 +312,7 @@ VOICE_TOOLS = [
             },
             "order_confirmed": {"type": "boolean", "description": "True only when the caller confirms after the final order summary."},
             "delivery_address": {"type": "string"},
+            "address_needs_followup": {"type": "boolean", "description": "True only for an Isavra courier address still unclear after two attempts."},
             "payment_method": {"type": "string"},
             "notes": {"type": "string"},
         },
@@ -1697,8 +1698,13 @@ class DatabaseTools:
                     return {"ok": False, "code": "phone_unconfirmed", "error": "The phone number must be read back and confirmed before placing the order."}
                 if arguments.get("order_confirmed") is not True:
                     return {"ok": False, "code": "not_confirmed", "error": "The caller did not confirm the order. Do not place it or ask for confirmation again."}
-                if not str(arguments.get("delivery_address", "")).strip():
+                address = str(arguments.get("delivery_address") or "").strip()
+                address_followup = config.get("company_name", "").casefold().startswith("isavra") and arguments.get("address_needs_followup") is True
+                if not address and not address_followup:
                     return {"ok": False, "code": "address_missing", "error": "A delivery address or pickup location is required. Ask which applies and collect the location."}
+                if address_followup:
+                    address = address or "Address pending confirmation"
+                    arguments = {**arguments, "notes": (str(arguments.get("notes") or "") + "\nAddress requires human follow-up.").strip()}
                 payment_method = str(arguments.get("payment_method", "")).strip()
                 selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment_method.casefold()), None)
                 raw_items = arguments.get("items")
@@ -1749,7 +1755,7 @@ class DatabaseTools:
                         phone,
                         customer,
                         Jsonb(items),
-                        str(arguments.get("delivery_address", ""))[:1000],
+                        address[:1000],
                         selected_method["name"] if selected_method else "",
                         str(arguments.get("notes", ""))[:2000],
                     ),
