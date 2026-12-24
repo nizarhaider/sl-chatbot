@@ -11,10 +11,13 @@ import time
 import uuid
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from io import BytesIO
 
 import aiohttp
+import cv2
 import httpx
+import numpy as np
 import psycopg
 from aiortc import RTCSessionDescription
 from dotenv import load_dotenv
@@ -59,6 +62,7 @@ from app.tools import (
 )
 
 logger = logging.getLogger(__name__)
+cv2.setNumThreads(1)
 chat_locks = {}
 PHOTO_MATCH_MIN_SCORE = 0.86
 PHOTO_MATCH_MIN_MARGIN = 0.04
@@ -128,6 +132,57 @@ async def describe_chat_image(client, part, text):
         return {'garment_type': 'other', 'construction': 'unclear', 'components': [], 'primary_color': '', 'description': '', 'keywords': '', 'product_label': '', 'matches': []}
 
 
+def photo_features(data):
+    with Image.open(BytesIO(data)) as image:
+        image = ImageOps.exif_transpose(image).convert('L')
+        image.thumbnail((768, 768))
+        pixels = np.asarray(image)
+        points, descriptors = cv2.SIFT_create(nfeatures=700).detectAndCompute(pixels, None)
+        return points, descriptors, image.width * image.height
+
+
+@lru_cache(maxsize=256)
+def catalogue_photo_features(data):
+    return photo_features(data)
+
+
+def same_photo_score(query, reference):
+    points, descriptors, area = query
+    other_points, other_descriptors, _ = reference
+    if descriptors is None or other_descriptors is None or len(other_descriptors) < 2:
+        return 0
+    matches = cv2.FlannBasedMatcher({'algorithm': 1, 'trees': 4}, {'checks': 48}).knnMatch(descriptors, other_descriptors, k=2)
+    good = [first for pair in matches if len(pair) == 2 for first, second in [pair] if first.distance < 0.74 * second.distance]
+    if len(good) < 30:
+        return 0
+    source = np.float32([points[match.queryIdx].pt for match in good])
+    target = np.float32([other_points[match.trainIdx].pt for match in good])
+    _, mask = cv2.findHomography(source, target, cv2.RANSAC, 4)
+    if mask is None:
+        return 0
+    inliers = mask.ravel().astype(bool)
+    count = int(inliers.sum())
+    if count < 30 or count / len(good) < 0.55:
+        return 0
+    coverage = cv2.contourArea(cv2.convexHull(source[inliers])) / area
+    return count if coverage >= 0.15 else 0
+
+
+def match_catalogue_photo(data, rows):
+    try:
+        query = photo_features(data)
+        scores = {}
+        for row in rows:
+            score = same_photo_score(query, catalogue_photo_features(bytes(row['image'])))
+            scores[row['product_id']] = max(scores.get(row['product_id'], 0), score)
+        ranked = sorted(scores, key=scores.get, reverse=True)
+        if ranked and scores[ranked[0]] and (len(ranked) == 1 or scores[ranked[0]] > scores[ranked[1]] * 1.3):
+            return ranked[0]
+    except (OSError, ValueError, cv2.error):
+        logger.exception('Could not match catalogue photo features')
+    return None
+
+
 async def compare_catalogue_images(client, part, candidates, customer_id, text):
     def load():
         with connection() as db:
@@ -138,12 +193,18 @@ async def compare_catalogue_images(client, part, candidates, customer_id, text):
                 (customer_id, [item['product_id'] for item in candidates])).fetchall()
     try:
         rows = await asyncio.to_thread(load)
+        if part.inline_data and part.inline_data.data:
+            preferred = {(item['product_id'], item['url']) for item in candidates}
+            photo_rows = [row for row in rows if (row['product_id'], row['url']) in preferred]
+            product_id = await asyncio.to_thread(match_catalogue_photo, part.inline_data.data, photo_rows)
+            if product_id:
+                return next((item for item in candidates if item['product_id'] == product_id), None)
         images = {}
         for row in rows:
             images.setdefault(row['product_id'], []).append(row)
         compared = set()
         content = [part, 'Compare the customer image with these catalogue images. The customer image may be a crop, screenshot, or different view. Identify the same garment only when distinctive visible details support it; do not confuse similar items or assume matching colour alone is enough. If uncertain or multiple garments match, return an empty product_id. Customer request: ' + text[:1000]]
-        for item in candidates:
+        for item in candidates[:6]:
             views = sorted(images.get(item['product_id'], []), key=lambda row: row['url'] != item['url'])[:2]
             for view in views:
                 try:
@@ -1303,7 +1364,9 @@ def create_bridge_app():
             exact = labeled[0] if len(labeled) == 1 else exact_matches[0] if len(exact_matches) == 1 else None
             if not exact and not exact_matches:
                 labeled_products = await tools.labeled_product_images(link['customer_id'], image_assessment.get('product_label', ''))
-                candidates = {item['product_id']: item for item in [*ranked_products[:6], *labeled_products]}
+                candidates = {}
+                for item in [*labeled_products, *ranked_products[:12]]:
+                    candidates.setdefault(item['product_id'], item)
                 if candidates:
                     exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], list(candidates.values()), link['customer_id'], text)
             relevant = ([exact] if exact else []) + [item for item in ranked_products if item is not exact and float(item.get('score') or 0) >= 0.80][:5]
