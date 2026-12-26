@@ -532,12 +532,16 @@ def order_error_reply(code, sample):
     return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
 
 
+def summary_field(text, label):
+    match = re.search(rf"^[ \t]*[-•]?[ \t]*(?:{label})[ \t]*[:：][ \t]*(.+?)[ \t]*$", text.replace("*", ""), re.IGNORECASE | re.MULTILINE)
+    return match.group(1).strip() if match else ""
+
+
 def confirmed_summary_order(history, products, methods, caller_phone, fulfillment_method):
     previous = history[-1]["text"] if history and history[-1]["role"] == "model" else ""
 
     def field(label):
-        match = re.search(rf"^\s*[-•]?\s*{label}\s*:\s*(.+?)\s*$", previous, re.IGNORECASE | re.MULTILINE)
-        return match.group(1).strip() if match else ""
+        return summary_field(previous, label)
 
     product_line = field("Item")
     quantity_text = field("Quantity")
@@ -552,19 +556,16 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         return None
     product = matches[0]
     details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
-    fulfillment = field("Fulfillment")
+    fulfillment = field("Fulfillment|Delivery Method")
     delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
     address = field("Delivery Address")
     if delivery_method == "pickup" and not address:
-        address = re.sub(r"\b(?:pick\s*up|at|from)\b", "", fulfillment, flags=re.IGNORECASE).strip(" ,:-")
+        address = re.sub(r"\b(?:pick\s*up|at|from)\b", "", fulfillment, flags=re.IGNORECASE).strip(" ,:-()")
     payment = field("Payment Method")
     configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
     name = field("Name")
-    contact_phone = valid_order_phone(field("Contact Number"))
-    caller_phone = valid_order_phone(caller_phone)
+    contact_phone = valid_order_phone(field(r"Contact Number|Contact No\.?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்"))
     if not name or delivery_method not in ("delivery", "pickup") or not address or not configured or not contact_phone:
-        return None
-    if caller_phone and contact_phone != caller_phone:
         return None
     return {
         "confirmed": True,
@@ -1724,12 +1725,7 @@ def create_bridge_app():
                 phone = re.sub(r'\D', '', str(order.get('customer_phone') or caller_phone))
                 items = order.get('items') or []
                 payment_method = order.get('payment_method')
-                contact_lines = re.findall(
-                    r'^[ \t]*[-•]?[ \t]*(?:Contact Number|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்)[ \t]*[:：][ \t]*([+\d() -]+)[ \t]*$',
-                    previous,
-                    re.IGNORECASE | re.MULTILINE,
-                )
-                summary_phone = next((number for line in contact_lines if (number := valid_order_phone(line))), '')
+                summary_phone = valid_order_phone(summary_field(previous, r'Contact Number|Contact No\.?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்'))
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
                 confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
                 methods = link.get('payment_methods')
