@@ -1879,6 +1879,8 @@ def create_bridge_app():
                     else:
                         reply = f'The exact item in your photo, {exact_name}, is currently out of stock.'
                     localize_reply = True
+            if photo_stock_facts:
+                photo_options = []
             if knowledge_image and re.fullmatch(r'\d{10,20}@(lid|s\.whatsapp\.net)', recipient):
                 document = next((doc for doc in references['knowledge'] if doc['name'] == knowledge_image and doc.get('image')), None)
                 if document:
