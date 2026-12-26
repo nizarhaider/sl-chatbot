@@ -556,6 +556,9 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         return None
     product = matches[0]
     details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
+    details = ", ".join(filter(None, [details, *(
+        f"{label}: {value}" for label in ("Size", "Colour", "Color") if (value := field(label))
+    )]))
     fulfillment = field("Fulfillment|Delivery Method")
     delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
     address = field("Delivery Address")
