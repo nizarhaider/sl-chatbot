@@ -559,6 +559,12 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
     details = ", ".join(filter(None, [details, *(
         f"{label}: {value}" for label in ("Size", "Colour", "Color") if (value := field(label))
     )]))
+    components = re.findall(r"^[ \t]*[-•][ \t]*(.+?)[ \t]*\([A-Z]{3}[ \t]*[\d,.]+\)[ \t]*$", previous.replace("*", ""), re.MULTILINE)
+    size = field("Size") or next(iter(re.findall(r"\bUK[ \t]*\d+\b", product_line, re.IGNORECASE)), "")
+    items = [
+        {"name": product["name"], "quantity": quantity, "details": ", ".join(filter(None, [component, size, field("Colour|Color")]))}
+        for component in components
+    ] if len(components) > 1 else [{"name": product["name"], "quantity": quantity, "details": details}]
     fulfillment = field("Fulfillment|Delivery Method")
     delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
     address = field("Delivery Address")
@@ -577,7 +583,7 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         "payment_method": configured["name"],
         "delivery_method": delivery_method,
         "delivery_address": address,
-        "items": [{"name": product["name"], "quantity": quantity, "details": details}],
+        "items": items,
     }
 
 
