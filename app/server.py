@@ -1734,6 +1734,19 @@ def create_bridge_app():
                 phone = re.sub(r'\D', '', str(order.get('customer_phone') or caller_phone))
                 items = order.get('items') or []
                 payment_method = order.get('payment_method')
+                photo_context = next((entry['text'] for entry in reversed(history) if entry['role'] == 'user' and '[Photo attached;' in entry['text']), '')
+                if isavra and photo_context:
+                    customer_choices = ' '.join(
+                        entry['text'] for entry in history if entry['role'] == 'user' and '[Photo attached;' not in entry['text']
+                    ) + ' ' + ' '.join(re.findall(r'; customer text: ([^\]]+)', photo_context)) + ' ' + text
+                    named_products = products_mentioned(customer_choices, products)
+                    matched = re.search(r'visual match: ([^;]+)', photo_context)
+                    photo_name = normalized_product_text(matched.group(1)) if matched else ''
+                    if not all(isinstance(item, dict) and (
+                        normalized_product_text(item.get('name', '')) == photo_name
+                        or item.get('name') in named_products
+                    ) for item in items):
+                        items = []
                 summary_phone = valid_order_phone(summary_field(previous, r'Contact Number|Contact No\.?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்'))
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
                 confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
