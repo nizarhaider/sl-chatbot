@@ -1421,10 +1421,13 @@ def create_bridge_app():
         stock_request = bool(re.search(r'\b(stock|available|availability|size|sizes|sizing|thiyenawada|thiyenawa|tiyenawada)\b|\buk\s*\d{1,2}\b|තොග|இருப்பு', text + ' ' + recent_customer_context, re.IGNORECASE))
         photo_stock_question = stock_request or bool(re.search(r'^\s*(?:do you (?:have|stock)|have(?: you)?(?: got)?|got)\b|\b(?:have|got)\b[^?]*\?', text, re.IGNORECASE))
         photo_requested = bool(re.search(r'\b(?:photos?|pictures?|images?|pics?|similar|alternatives)\b', text, re.IGNORECASE))
+        photo_stock_facts = ''
         if has_image and image_assessment['matches'] and photo_stock_question and not photo_requested:
             products = image_assessment.get('photo_products', [])
             reply = verified_photo_stock_reply(image_assessment['matches'], products) or unverified_photo_stock_reply(image_assessment['matches'], products)
-            if reply:
+            if reply and isavra:
+                photo_stock_facts = reply
+            elif reply:
                 localized = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': localized if image_assessment['matches'][0] in localized else reply, 'transcription': transcription}
         price_request = bool(re.search(r'\b(price|cost|how much|sale|regular price|keeyada|ganan)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
@@ -1529,6 +1532,19 @@ def create_bridge_app():
         instructions.append('Follow the language and script of the most recent substantive customer messages, including romanized Sinhala or Tamil. Older messages must not override it. Short replies, product names, numbers and English loanwords alone do not mean the customer switched to English. Return JSON with reply, media_request, product_photo, product_photo_intent, product_photo_color, product_photo_count, product_photo_all_views, and knowledge_image. Set product_photo_color only when the customer clearly requests a color shown in verified photo metadata; map names only when metadata confirms them. Set product_photo_intent to more only for additional views of the same shared product, similar only for different products, and single for a normal/repeated photo request. When a size chart is requested, set knowledge_image to the exact name of the referenced image document if applicable. If no applicable chart exists for the referenced product, explain that clearly in the customer’s language and do not claim it was sent. If the customer also currently asks about a product, answer that question briefly. Do not repeat the chart offer when it has been explicitly requested. Do not provide a chart link or measurements in place of the image.')
         instructions.append('For a request to see a particular angle of an item, set product_photo_view to front or back according to the meaning of the request in any language. Set photo_refers_to_previous_product when the requested view refers to the most recently discussed or pictured product, including a component of a previously identified set. Set media_request to product_photos for such requests and use the exact catalogue product name when available. A request for an angle is a photo request even when the customer does not explicitly say photo. Set the view to any for questions about stock, price, fit or policies without a request to see an angle.')
         instructions.append('Choose reply_language from the latest substantive customer message, including romanized Sinhala or Tamil. Keep all reply text and photo captions in that one language and script. Product names, prices and codes may remain as written. A short acknowledgement inherits the previous customer language.')
+        if photo_stock_facts:
+            chart_available = bool(chart_data and any('size chart' in doc['name'].casefold() and doc.get('image') for doc in chart_data[1]['knowledge']))
+            instructions.append(
+                f'Verified pictured-product stock information: {photo_stock_facts}\n'
+                'For this pictured-product enquiry, respond as a helpful Isavra sales assistant. '
+                'Acknowledge the enquiry naturally, name the matched item and explain the available colours and sizes conversationally. '
+                'When available, offer one relevant next step, such as sharing the size chart if applicable or helping with an order. '
+                'Only offer the chart if it is available, the style is not a blazer or blazer dress, and the customer has not already been offered it or declined. '
+                f'Chart image available: {chart_available}. '
+                'For an unavailable item, suggest relevant verified in-stock alternatives when supplied. '
+                'Never invent stock, price or product details. Do not send media without a request or clear consent. '
+                'This guidance takes precedence over the general instruction to avoid a next step for stock enquiries.'
+            )
         references_ms = (time.perf_counter() - started) * 1000
         key = f'{connection_id}:{peer}'
         lock = chat_locks.setdefault(key, asyncio.Lock())
