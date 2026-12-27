@@ -544,6 +544,16 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         return summary_field(previous, label)
 
     product_line = field("Item")
+    components = re.findall(r"^[ \t]*[-•][ \t]*(.+?)[ \t]*\([A-Z]{3}[ \t]*[\d,.]+\)[ \t]*$", previous.replace("*", ""), re.MULTILINE)
+    if not product_line and len(components) > 1:
+        candidates = [
+            product for product in products if product.get("name") and all(
+                normalized_product_text(component).startswith(" ".join(normalized_product_text(product["name"]).split()[:2]) + " ")
+                for component in components
+            )
+        ]
+        if len(candidates) == 1:
+            product_line = candidates[0]["name"]
     quantity_text = field("Quantity")
     try:
         quantity = int(quantity_text or "1")
@@ -559,7 +569,6 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
     details = ", ".join(filter(None, [details, *(
         f"{label}: {value}" for label in ("Size", "Colour", "Color") if (value := field(label))
     )]))
-    components = re.findall(r"^[ \t]*[-•][ \t]*(.+?)[ \t]*\([A-Z]{3}[ \t]*[\d,.]+\)[ \t]*$", previous.replace("*", ""), re.MULTILINE)
     size = field("Size") or next(iter(re.findall(r"\bUK[ \t]*\d+\b", product_line, re.IGNORECASE)), "")
     items = [
         {"name": product["name"], "quantity": quantity, "details": ", ".join(filter(None, [component, size, field("Colour|Color")]))}
@@ -1725,8 +1734,10 @@ def create_bridge_app():
                 return {'reply': reply, 'transcription': transcription}
             order = None if chart_requested or product_photo or response.get('order_confirmation') is not True else response.get('order')
             manual_handover = False
+            summary_order = None
             if can_order and not chart_requested and not product_photo and response.get('order_confirmation') is True:
-                order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone, response.get('order_fulfillment')) or order
+                summary_order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone, response.get('order_fulfillment'))
+                order = summary_order or order
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
                 localize_reply = True
                 previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
@@ -1751,7 +1762,7 @@ def create_bridge_app():
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
                 confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
                 methods = link.get('payment_methods')
-                valid = bool(name) and bool(phone) and confirmed_phone and order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and str(item['name']).casefold() in previous.casefold() and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
+                valid = bool(name) and bool(phone) and confirmed_phone and order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and (str(item['name']).casefold() in previous.casefold() or summary_order is not None and item in summary_order['items']) and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 delivery_method = str(order.get('delivery_method', '')).casefold().strip()
                 delivery_address = str(order.get('delivery_address') or '').strip()
