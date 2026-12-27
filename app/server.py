@@ -1481,15 +1481,16 @@ def create_bridge_app():
             references['products'].insert(0, recent)
         products = references['products']
         if isavra and not has_image and photo_anchors and re.search(r'\b(?:uk\s*\d{1,2}|size\s*\d{1,2})\b', text, re.IGNORECASE):
-            anchor = next((entry['text'] for entry in reversed(history) if entry['role'] == 'user' and '[Photo attached;' in entry['text']), '')
+            anchor = next((entry['text'] for entry in reversed(history[-6:]) if entry['role'] == 'user' and '[Photo attached;' in entry['text']), '')
             product_id = re.search(r'product id: ([0-9a-f-]{36})', anchor)
-            if product_id and not products_mentioned(text, products):
+            recent_choices = ' '.join(entry['text'] for entry in history[-6:] if entry['role'] == 'user' and '[Photo attached;' not in entry['text']) + ' ' + text
+            if product_id and not products_mentioned(recent_choices, products):
                 pictured = await tools.photo_products(link['customer_id'], [product_id.group(1)])
                 if pictured:
                     item = pictured[0]
                     if item.get('website_id'):
                         await tools.live_product_stock(link.get('website_url'), item)
-                    if item.get('website_in_stock') is None and item.get('variant_stock') is None:
+                    if item.get('website_in_stock') is not False and not item.get('variant_stock'):
                         reply = f"I can't confirm the current stock for {item['name']} in that size right now. Would you like help finding a similar available style?"
                         reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                         return {'reply': reply, 'transcription': transcription}
