@@ -215,7 +215,7 @@ async def compare_catalogue_images(client, part, candidates, customer_id, text):
                 (customer_id, [item['product_id'] for item in candidates])).fetchall()
     try:
         rows = await asyncio.to_thread(load)
-        if part.inline_data and part.inline_data.data:
+        if len(candidates) > 1 and part.inline_data and part.inline_data.data:
             preferred = {(item['product_id'], item['url']) for item in candidates}
             photo_rows = [row for row in rows if (row['product_id'], row['url']) in preferred]
             product_id = await asyncio.to_thread(match_catalogue_photo, part.inline_data.data, photo_rows)
@@ -1409,7 +1409,8 @@ def create_bridge_app():
                 for item in [*labeled_products, *ranked_products[:12]]:
                     candidates.setdefault(item['product_id'], item)
                 if candidates:
-                    exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], list(candidates.values()), link['customer_id'], text)
+                    comparison = labeled_products if len(labeled_products) == 1 else list(candidates.values())
+                    exact = await compare_catalogue_images(request.app.state.chat_client, image_parts[0], comparison, link['customer_id'], text)
             relevant = ([exact] if exact else []) + [item for item in ranked_products if item is not exact and float(item.get('score') or 0) >= 0.80][:5]
             image_assessment.update(matches=[exact['name']] if exact else [], similar_matches=[item['name'] for item in relevant if item is not exact][:4], candidate_products=relevant)
             product_ids = [item['product_id'] for item in relevant]
