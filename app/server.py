@@ -537,13 +537,25 @@ def order_error_reply(code, sample):
     return messages.get(code, {}).get(language, "I couldn't record the order because of a temporary system problem. Please try again later.")
 
 
+def normalized_summary(text):
+    labels = {
+        "Bhadu wisthara": "Item", "Bhaandaya": "Item", "Nama": "Name",
+        "Dhurakathana ankaya": "Contact No", "Gannaa kramaya": "Delivery Method",
+        "Delivery Kramaya": "Delivery Method", "Delivery Lipinaya": "Delivery Address",
+        "Gevim kramaya": "Payment Method", "Gewum Kramaya": "Payment Method",
+    }
+    for label, replacement in labels.items():
+        text = re.sub(rf"^([ \t*•-]*){label}([* \t]*[:：])", rf"\g<1>{replacement}\g<2>", text, flags=re.IGNORECASE | re.MULTILINE)
+    return text
+
+
 def summary_field(text, label):
-    match = re.search(rf"^[ \t]*[-•]?[ \t]*(?:{label})[ \t]*[:：][ \t]*(.+?)[ \t]*$", text.replace("*", ""), re.IGNORECASE | re.MULTILINE)
+    match = re.search(rf"^[ \t]*[-•]?[ \t]*(?:{label})[ \t]*[:：][ \t]*(.+?)[ \t]*$", normalized_summary(text).replace("*", ""), re.IGNORECASE | re.MULTILINE)
     return match.group(1).strip() if match else ""
 
 
 def summary_fulfillment(text):
-    value = " ".join(re.findall(r"^[ \t]*[-•]?[ \t]*(?:Fulfillment|Delivery Method|Delivery)[ \t]*[:：][ \t]*(.+?)[ \t]*$", text.replace("*", ""), re.IGNORECASE | re.MULTILINE))
+    value = " ".join(re.findall(r"^[ \t]*[-•]?[ \t]*(?:Fulfillment|Delivery Method|Delivery)[ \t]*[:：][ \t]*(.+?)[ \t]*$", normalized_summary(text).replace("*", ""), re.IGNORECASE | re.MULTILINE))
     return {
         method for method, pattern in (
             ("pickup", r"\b(?:pick\s*up|collect(?:ion)?)\b"),
