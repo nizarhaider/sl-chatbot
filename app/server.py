@@ -452,7 +452,7 @@ async def localize_chat_reply(client, reply, history, text, language=None):
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('CHAT_MODEL', 'gemini-3.8-flash'),
-            contents=['Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + ('\nUse this language and script for the entire reply: ' + language if language else '') + '\nReply:\n' + reply],
+            contents=['Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Use warm, respectful customer-service language. Avoid slang, overly familiar expressions and exaggerated enthusiasm. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + ('\nUse this language and script for the entire reply: ' + language if language else '') + '\nReply:\n' + reply],
             config=genai.types.GenerateContentConfig(max_output_tokens=1024, thinking_config=genai.types.ThinkingConfig(thinking_level='low')),
         )
         translated = str(result.text or '').strip()
@@ -477,6 +477,11 @@ def order_error_reply(code, sample):
             "en": "Would you like delivery or pickup? Please share the delivery address or pickup location.",
             "si": "ඔබට delivery ද pickup ද අවශ්‍ය? delivery ලිපිනය හෝ pickup ස්ථානය කියන්න.",
             "ta": "டெலிவரியா அல்லது pickup வேண்டுமா? டெலிவரி முகவரி அல்லது pickup இடத்தைத் தெரிவிக்கவும்.",
+        },
+        "delivery_address_missing": {
+            "en": "Could you share the street address and city for courier delivery?",
+            "si": "කුරියර් බෙදාහැරීම සඳහා වීදිය සහ නගරය සඳහන් ලිපිනය ලබා දිය හැකිද?",
+            "ta": "கூரியர் டெலிவரிக்கான தெரு முகவரியையும் நகரத்தையும் தெரிவிக்க முடியுமா?",
         },
         "invalid_phone": {
             "en": "That phone number did not validate. Could you give me the number again?",
@@ -574,15 +579,19 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         {"name": product["name"], "quantity": quantity, "details": ", ".join(filter(None, [component, size, field("Colour|Color")]))}
         for component in components
     ] if len(components) > 1 else [{"name": product["name"], "quantity": quantity, "details": details}]
-    fulfillment = field("Fulfillment|Delivery Method")
+    fulfillment = field("Fulfillment|Delivery Method|Delivery")
     delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
-    address = field("Delivery Address")
+    if re.search(r"\b(?:pick\s*up|collect(?:ion)?)\b", fulfillment, re.IGNORECASE):
+        delivery_method = "pickup"
+    elif re.search(r"\b(?:courier(?:ed)?|deliver(?:y|ed)?)\b", fulfillment, re.IGNORECASE):
+        delivery_method = "delivery"
+    address = field("Delivery Address|Address")
     if delivery_method == "pickup" and not address:
         address = re.sub(r"\b(?:pick\s*up|at|from)\b", "", fulfillment, flags=re.IGNORECASE).strip(" ,:-()")
-    payment = field("Payment Method")
+    payment = re.sub(r"\s*\([^()]*\)\s*$", "", field("Payment Method|Payment"))
     configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
     name = field("Name")
-    contact_phone = valid_order_phone(field(r"Contact Number|Contact No\.?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்"))
+    contact_phone = valid_order_phone(field(r"Contact(?: Number| No\.?)?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்"))
     if not name or delivery_method not in ("delivery", "pickup") or not address or not configured or not contact_phone:
         return None
     return {
@@ -1565,7 +1574,7 @@ def create_bridge_app():
         instructions.append('Enabled tool capabilities for this chat: ' + json.dumps(available_tools, ensure_ascii=False) + '. Treat this as the complete list of actions the agent can perform. Set business_action_requested true when the customer asks the business to perform an operational action or change, rather than provide information. Set business_action_tool to the exact enabled non-ticket tool that performs that request, or an empty string if no such tool exists. For cancel_order, put only the order reference or item description the customer supplied in business_action_order_reference; leave it empty if none was supplied. Never ticket an action that a listed tool can execute. Never use create_ticket as the requested action tool. Set business_action_status to supported only when that named tool can perform the request, needs_customer_input only when the customer must provide details for a supported action, team_followup when the required action is absent, and not_applicable only when no business action was requested. For team_followup, create a ticket with the request and available context if create_ticket is enabled. Do not claim an outcome for an action before its tool succeeds.')
         instructions.append('Follow the language and script of the most recent substantive customer messages, including romanized Sinhala or Tamil. Older messages must not override it. Short replies, product names, numbers and English loanwords alone do not mean the customer switched to English. Return JSON with reply, media_request, product_photo, product_photo_intent, product_photo_color, product_photo_count, product_photo_all_views, and knowledge_image. Set product_photo_color only when the customer clearly requests a color shown in verified photo metadata; map names only when metadata confirms them. Set product_photo_intent to more only for additional views of the same shared product, similar only for different products, and single for a normal/repeated photo request. When a size chart is requested, set knowledge_image to the exact name of the referenced image document if applicable. If no applicable chart exists for the referenced product, explain that clearly in the customer’s language and do not claim it was sent. If the customer also currently asks about a product, answer that question briefly. Do not repeat the chart offer when it has been explicitly requested. Do not provide a chart link or measurements in place of the image.')
         instructions.append('For a request to see a particular angle of an item, set product_photo_view to front or back according to the meaning of the request in any language. Set photo_refers_to_previous_product when the requested view refers to the most recently discussed or pictured product, including a component of a previously identified set. Set media_request to product_photos for such requests and use the exact catalogue product name when available. A request for an angle is a photo request even when the customer does not explicitly say photo. Set the view to any for questions about stock, price, fit or policies without a request to see an angle.')
-        instructions.append('Choose reply_language from the latest substantive customer message, including romanized Sinhala or Tamil. Keep all reply text and photo captions in that one language and script. Product names, prices and codes may remain as written. A short acknowledgement inherits the previous customer language.')
+        instructions.append('Choose reply_language from the latest substantive customer message, including romanized Sinhala or Tamil. Keep all reply text and photo captions in that one language and script. Use warm, respectful customer-service language even if the customer uses slang. Avoid overly familiar expressions and exaggerated enthusiasm. Product names, prices and codes may remain as written. A short acknowledgement inherits the previous customer language.')
         if photo_stock_facts:
             chart_available = bool(chart_data and any('size chart' in doc['name'].casefold() and doc.get('image') for doc in chart_data[1]['knowledge']))
             instructions.append(
@@ -1773,7 +1782,7 @@ def create_bridge_app():
                         or item.get('name') in named_products
                     ) for item in items):
                         items = []
-                summary_phone = valid_order_phone(summary_field(previous, r'Contact Number|Contact No\.?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்'))
+                summary_phone = valid_order_phone(summary_field(previous, r'Contact(?: Number| No\.?)?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்'))
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
                 confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
                 methods = link.get('payment_methods')
@@ -1817,7 +1826,7 @@ def create_bridge_app():
                         reply = order_error_reply(placed.get('code'), previous)
                 else:
                     logger.warning('Order confirmation could not be validated: items=%s, payment=%s, delivery=%s', bool(items), bool(configured), delivery_method in ('delivery', 'pickup'))
-                    missing = 'name_missing' if not name else 'phone_unconfirmed' if not phone or not confirmed_phone else 'product_missing' if not items else 'address_missing' if delivery_method not in ('delivery', 'pickup') or delivery_method == 'delivery' and not delivery_address else 'payment_missing' if not configured else ''
+                    missing = 'name_missing' if not name else 'phone_unconfirmed' if not phone or not confirmed_phone else 'product_missing' if not items else 'address_missing' if delivery_method not in ('delivery', 'pickup') else 'delivery_address_missing' if delivery_method == 'delivery' and not delivery_address else 'payment_missing' if not configured else ''
                     reply = order_error_reply(missing, previous) if missing else 'Sorry, I could not confirm all the order details. Could you please check the item, delivery or pickup, and payment method?'
             model_ms = (time.perf_counter() - model_started) * 1000
             if result and result.usage_metadata:
