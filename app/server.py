@@ -543,7 +543,7 @@ def summary_field(text, label):
 
 
 def summary_fulfillment(text):
-    value = summary_field(text, "Fulfillment|Delivery Method|Delivery")
+    value = " ".join(re.findall(r"^[ \t]*[-•]?[ \t]*(?:Fulfillment|Delivery Method|Delivery)[ \t]*[:：][ \t]*(.+?)[ \t]*$", text.replace("*", ""), re.IGNORECASE | re.MULTILINE))
     return {
         method for method, pattern in (
             ("pickup", r"\b(?:pick\s*up|collect(?:ion)?)\b"),
@@ -591,7 +591,7 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
     ] if len(components) > 1 else [{"name": product["name"], "quantity": quantity, "details": details}]
     fulfillment = field("Fulfillment|Delivery Method|Delivery")
     choices = summary_fulfillment(previous)
-    if len(choices) > 1 or choices and fulfillment_method in ("pickup", "delivery") and fulfillment_method not in choices:
+    if len(choices) != 1 or fulfillment_method in ("pickup", "delivery") and fulfillment_method not in choices:
         return None
     delivery_method = fulfillment_method if fulfillment_method in ("pickup", "delivery") else ""
     if choices:
