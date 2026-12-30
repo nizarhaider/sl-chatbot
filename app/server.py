@@ -628,7 +628,7 @@ async def extract_confirmed_order(client, model, history, text, products, method
             }, "required": ["name", "quantity", "details"]}},
         }, "required": ["confirmed", "customer_name", "customer_phone", "delivery_method", "delivery_address", "payment_method", "address_needs_followup", "items"],
     }
-    context = {"conversation": history[-12:], "latest_customer_message": text, "catalogue_names": [p.get("name") for p in products if p.get("name")], "payment_methods": [m.get("name") for m in methods if isinstance(m, dict)], "sender_number": caller_phone}
+    context = {"conversation": history[-10:], "latest_customer_message": text, "catalogue_names": [p.get("name") for p in products if p.get("name")], "payment_methods": [m.get("name") for m in methods if isinstance(m, dict)], "sender_number": caller_phone}
     result = await client.aio.models.generate_content(
         model=model,
         contents=json.dumps(context, ensure_ascii=False),
@@ -1476,7 +1476,7 @@ def create_bridge_app():
             image_assessment = {'description': '', 'keywords': '', 'matches': [], 'similar_matches': []}
         image_product_names = list(dict.fromkeys([*image_assessment['matches'], *image_assessment['similar_matches']]))
         chart_requested = False
-        model_history = history[-15:]
+        model_history = history[-10:]
         sent_photo_history = [item['text'] for item in history if '[Product photo sent;' in item['text'] or '[Photo attached;' in item['text']]
         photo_anchors = list(dict.fromkeys(sent_photo_history[-4:]))
         recent_customer_context = ' '.join(item['text'] for item in history[-6:] if item['role'] == 'user')

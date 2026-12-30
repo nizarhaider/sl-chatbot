@@ -1065,7 +1065,7 @@ class DatabaseTools:
                        and contact_phone=any(%s) and direction in ('inbound','outbound')
                        and status in ('received','sent') and created_at>now()-interval '2 days'
                        {session_filter}
-                       order by created_at desc,id desc limit 12""",
+                       order by created_at desc,id desc limit 10""",
                     params,
                 ).fetchall()
         try:
@@ -1088,8 +1088,8 @@ class DatabaseTools:
                        where connection_id=%s and contact_phone=%s and direction in ('inbound','outbound')
                          and status in ('received','sent') and provider_message_id is distinct from %s
                          and created_at>now()-interval '2 days' {session_filter}
-                       order by created_at desc,id desc limit %s""",
-                    (*params, 10 if os.environ.get('CLOUD_TEST_MODE') == '1' else 15),
+                       order by created_at desc,id desc limit 10""",
+                    params,
                 ).fetchall()
                 return [
                     {"role": "user" if row["direction"] == "inbound" else "model", "text": row["body"], "photo_reply": str(row["provider_message_id"] or "").startswith("image-reply:")}
