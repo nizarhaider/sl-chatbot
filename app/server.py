@@ -612,7 +612,7 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
     payment = re.sub(r"\s*\([^()]*\)\s*$", "", field("Payment Method|Payment"))
     configured = next((item for item in methods if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment.casefold()), None)
     name = field("Name")
-    contact_phone = valid_order_phone(field(r"Contact(?: Number| No\.?)?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்"))
+    contact_phone = valid_order_phone(field(r"Contact(?: Number| No\.?)?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்")) or caller_phone
     if not name or delivery_method not in ("delivery", "pickup") or not address or not configured or not contact_phone:
         return None
     return {
@@ -1575,7 +1575,7 @@ def create_bridge_app():
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
             methods = link.get('payment_methods')
             instructions.append(payment_policy(methods))
-            instructions.append(ISAVRA_ORDER_COLLECTION + f' The current WhatsApp number is {caller_phone}. When details are already supplied, ask only for what is missing. Set selected_payment_method to the configured method only when the latest customer message explicitly selects it for the current order, otherwise leave it empty.' if isavra else f'For an order, collect the name, confirm WhatsApp number {caller_phone} or another number, exact item, delivery or pickup location and configured payment method. Summarize once and ask for final approval.')
+            instructions.append(ISAVRA_ORDER_COLLECTION.replace('Use Name, Contact No, Delivery method', 'Use Name, Delivery method').replace('Prefill the WhatsApp number when available and let them correct it.', '') + f' For chat, use the current WhatsApp number {caller_phone} automatically without asking for or confirming it. If unavailable, ask for a contact number. If the customer explicitly provides another number, use that instead. When details are already supplied, ask only for what is missing. Set selected_payment_method to the configured method only when the latest customer message explicitly selects it for the current order, otherwise leave it empty.' if isavra else f'For an order, collect the name, confirm WhatsApp number {caller_phone} or another number, exact item, delivery or pickup location and configured payment method. Summarize once and ask for final approval.')
             instructions.append('Keep any phone number the customer has supplied or confirmed throughout the current order unless they change it. Set order_confirmation to true only when the latest customer message clearly confirms the immediately preceding complete order summary without changing any details. Interpret the message in context in any language; confirmation of a phone number alone, an ambiguous answer, a refusal, or a requested change is not confirmation to place the order. Set order_fulfillment to the current order’s delivery or pickup choice from the conversation, or unknown if not clearly stated. Do not lose this choice when the summary gives only a location.')
         guidance = (link['message_reply_instructions'] or '').strip()
         if isavra:
@@ -1783,7 +1783,7 @@ def create_bridge_app():
             manual_handover = False
             summary_order = None
             if can_order and not chart_requested and not product_photo and response.get('order_confirmation') is True:
-                summary_order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone, response.get('order_fulfillment'))
+                summary_order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone if isavra else '', response.get('order_fulfillment'))
                 order = summary_order or order
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
                 localize_reply = True
@@ -1807,7 +1807,10 @@ def create_bridge_app():
                         items = []
                 summary_phone = valid_order_phone(summary_field(previous, r'Contact(?: Number| No\.?)?|Phone Number|WhatsApp Number|தொலைபேசி எண்|தொடர்பு எண்'))
                 order_phone = valid_order_phone(order.get('customer_phone') or caller_phone)
-                confirmed_phone = bool(summary_phone and order_phone and summary_phone == order_phone)
+                if isavra and caller_phone and not summary_phone:
+                    order_phone = caller_phone
+                    order['customer_phone'] = caller_phone
+                confirmed_phone = bool(order_phone and (summary_phone == order_phone or isavra and order_phone == caller_phone))
                 methods = link.get('payment_methods')
                 valid = bool(name) and bool(phone) and confirmed_phone and order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and (str(item['name']).casefold() in previous.casefold() or summary_order is not None and item in summary_order['items']) and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
