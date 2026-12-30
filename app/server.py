@@ -48,6 +48,7 @@ from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
 from app.prompts import (
     ISAVRA_DELIVERY_POLICY,
     ISAVRA_ORDER_COLLECTION,
+    ISAVRA_RESPONSE_STYLE,
     ORDER_CONFIRMATION,
     ORDER_SAFETY,
     payment_policy,
@@ -1598,6 +1599,7 @@ def create_bridge_app():
                 instructions.append('For a customer asking whether the item in an attached photo is available, answer its live stock status and set media_request to product_photos so the exact item photo is sent when identified; this intent applies in every language and does not require a separate request to send the photo.')
                 instructions.append('Product photos being sent with this reply: ' + json.dumps(photo_options, ensure_ascii=False) + '. Do not mention that photos are included or being sent. If empty, do not claim an image will be sent.')
         if isavra:
+            instructions.append(ISAVRA_RESPONSE_STYLE)
             instructions.append(ISAVRA_DELIVERY_POLICY)
             instructions.append("For an Isavra order, treat cash on delivery as courier delivery unless the customer explicitly chooses pickup. An address or a request for courier also establishes delivery. Keep the chosen method and address through confirmation; ask only for missing details. At the start of a new order, confirm any address from a previous order before reusing it. Include the full product name, delivery method and address in the final summary, with one clearly labelled field per line. Apply these rules in every language and script. If the customer explicitly chooses pickup, respect it and confirm payment separately if needed. Never ask delivery or pickup again when already clear.")
             instructions.append("Isavra apparel flow: for a requested item, verify the exact product and requested size against live variant stock before promising availability. Check each item separately when several are requested. Answer the customer's question first; when sizing is relevant, make the size chart an optional offer and send it only if requested or clearly accepted. Use the saved chart mapping: UK 06 XS, UK 08 S (bust 33–34, waist 27–28, hip 36–37 inches), UK 10 M, UK 12 L, UK 14 XL; use the saved image for exact ranges. For a blazer or blazer dress, never use the general chart. Map alpha and UK size labels only when the saved mapping or that product's options support it. Give available sizes in the product's listed labels. Do not claim a neighboring or larger size will fit without product-specific measurement evidence; ask for the customer's measurements when they want fit advice. Answer stock-only questions directly. For a question about one size, colour, or size-colour combination, state the requested option's status first; if it is unavailable, list only catalogue-supported in-stock sizes for the same colour. Do not add an order prompt to stock-only answers. For product questions, answer what was asked and offer a relevant size chart after a positive availability confirmation or an in-stock alternative, unless already offered or declined; do not mention fulfillment or payment until they say yes. For multi-piece products, use verified option prices to state the price of each requested piece and the total when the customer asks about the full set; say that pieces are sold separately when applicable. Do not use a single parent price as the full set price or total pieces when any component price is missing. The active offer runs through 3 January 2027 for eligible website items priced below LKR 2,500. When a verified regular price is above the current price, explain that it is already discounted and give both prices; do not offer an extra discount. Pickup is available in Kiribathgoda. The exact street address or landmark is not in the saved business information; never invent one. If asked for the exact pickup point, say only Kiribathgoda is listed and ask whether they would still like pickup. If an image is attached, identify the requested item cautiously; never claim an exact match without evidence.")
@@ -2147,8 +2149,11 @@ def create_bridge_app():
                                if isinstance(item, dict) and str(item.get('name', '')).casefold() == selected), None)
                 if method and 'bank transfer' in selected and method.get('details'):
                     details = method['details'].strip()
-                    if details and details not in reply:
-                        reply = f'{reply}\n{details}\nPlease send the payment receipt here.'.strip()
+                    lines = details.splitlines()
+                    fields = [line for line in lines if ':' in line] or lines
+                    missing = [line for line in fields if (value := line.partition(':')[2].strip() or line.strip()) and value.casefold() not in reply.casefold()]
+                    if missing:
+                        reply = f"{reply}\n" + "\n".join(missing)
                         localize_reply = True
             if reply and localize_reply:
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
