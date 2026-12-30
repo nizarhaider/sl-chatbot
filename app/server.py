@@ -477,9 +477,9 @@ def order_error_reply(code, sample):
             "ta": "டெலிவரியா அல்லது pickup வேண்டுமா? டெலிவரி முகவரி அல்லது pickup இடத்தைத் தெரிவிக்கவும்.",
         },
         "delivery_address_missing": {
-            "en": "Could you share the street address and city for courier delivery?",
-            "si": "කුරියර් බෙදාහැරීම සඳහා වීදිය සහ නගරය සඳහන් ලිපිනය ලබා දිය හැකිද?",
-            "ta": "கூரியர் டெலிவரிக்கான தெரு முகவரியையும் நகரத்தையும் தெரிவிக்க முடியுமா?",
+            "en": "Could you share your full delivery address, including house or building number, street and city?",
+            "si": "කුරියර් බෙදාහැරීමට නිවසේ හෝ ගොඩනැගිල්ලේ අංකය, වීදිය සහ නගරය ඇතුළත් සම්පූර්ණ ලිපිනය ලබා දෙන්න.",
+            "ta": "கூரியர் டெலிவரிக்கு வீடு அல்லது கட்டிட எண், தெரு மற்றும் நகரம் உட்பட முழு முகவரியைத் தெரிவிக்கவும்.",
         },
         "invalid_phone": {
             "en": "That phone number did not validate. Could you give me the number again?",
@@ -584,12 +584,13 @@ def confirmed_summary_order(history, products, methods, caller_phone, fulfillmen
         quantity = int(quantity_text or "1")
     except ValueError:
         return None
-    if not product_line or quantity < 1:
+    if quantity < 1:
         return None
-    matches = [product for product in products if product.get("name") and product["name"].casefold() in product_line.casefold()]
+    matches = [product for product in products if product.get("name") and product["name"].casefold() in (product_line or previous).casefold()]
     if len(matches) != 1:
         return None
     product = matches[0]
+    product_line = product_line or next(line for line in previous.splitlines() if product["name"].casefold() in line.casefold())
     details = re.sub(re.escape(product["name"]), "", product_line, count=1, flags=re.IGNORECASE).strip(" ()-–—,;")
     details = ", ".join(filter(None, [details, *(
         f"{label}: {value}" for label in ("Size", "Colour", "Color") if (value := field(label))
@@ -1565,7 +1566,7 @@ def create_bridge_app():
                 instructions.append('For a customer asking whether the item in an attached photo is available, answer its live stock status and set media_request to product_photos so the exact item photo is sent when identified; this intent applies in every language and does not require a separate request to send the photo.')
                 instructions.append('Product photos being sent with this reply: ' + json.dumps(photo_options, ensure_ascii=False) + '. Do not mention that photos are included or being sent. If empty, do not claim an image will be sent.')
         if isavra:
-            instructions.append("For an Isavra order, treat cash on delivery as courier delivery unless the customer explicitly chooses pickup. An address or a request for courier also establishes delivery. Keep the chosen method and address through confirmation; ask only for missing details. If the customer explicitly chooses pickup, respect it and confirm payment separately if needed. Never ask delivery or pickup again when already clear.")
+            instructions.append("For an Isavra order, treat cash on delivery as courier delivery unless the customer explicitly chooses pickup. An address or a request for courier also establishes delivery. Keep the chosen method and address through confirmation; ask only for missing details. At the start of a new order, confirm any address from a previous order before reusing it. Include the full product name, delivery method and address in the final summary, with one clearly labelled field per line. Apply these rules in every language and script. If the customer explicitly chooses pickup, respect it and confirm payment separately if needed. Never ask delivery or pickup again when already clear.")
             instructions.append("Isavra apparel flow: for a requested item, verify the exact product and requested size against live variant stock before promising availability. Check each item separately when several are requested. Answer the customer's question first; when sizing is relevant, make the size chart an optional offer and send it only if requested or clearly accepted. Use the saved chart mapping: UK 06 XS, UK 08 S (bust 33–34, waist 27–28, hip 36–37 inches), UK 10 M, UK 12 L, UK 14 XL; use the saved image for exact ranges. For a blazer or blazer dress, never use the general chart. Map alpha and UK size labels only when the saved mapping or that product's options support it. Give available sizes in the product's listed labels. Do not claim a neighboring or larger size will fit without product-specific measurement evidence; ask for the customer's measurements when they want fit advice. Answer stock-only questions directly. For a question about one size, colour, or size-colour combination, state the requested option's status first; if it is unavailable, list only catalogue-supported in-stock sizes for the same colour. Do not add an order prompt to stock-only answers. For product questions, answer what was asked and offer a relevant size chart after a positive availability confirmation or an in-stock alternative, unless already offered or declined; do not mention fulfillment or payment until they say yes. For multi-piece products, use verified option prices to state the price of each requested piece and the total when the customer asks about the full set; say that pieces are sold separately when applicable. Do not use a single parent price as the full set price or total pieces when any component price is missing. The active offer runs through 3 January 2027 for eligible website items priced below LKR 2,500. When a verified regular price is above the current price, explain that it is already discounted and give both prices; do not offer an extra discount. Pickup is available in Kiribathgoda. The exact street address or landmark is not in the saved business information; never invent one. If asked for the exact pickup point, say only Kiribathgoda is listed and ask whether they would still like pickup. If an image is attached, identify the requested item cautiously; never claim an exact match without evidence.")
             instructions.append("For a customer asking about a colour in a photo, answer the colour question in text before any photo is sent. Check current variant_stock: if the requested colour is unavailable but another colour is confirmed in stock, say the requested colour is unavailable and name the available colour. If colour stock is not listed, say you cannot confirm another colour; do not infer stock from the product name or photo. Never send a product photo as the only response to a question. Keep the reply warm and concise.")
             if has_image:
@@ -1783,6 +1784,10 @@ def create_bridge_app():
             manual_handover = False
             summary_order = None
             if can_order and not chart_requested and not product_photo and response.get('order_confirmation') is True:
+                previous = history[-1]['text'] if history and history[-1]['role'] == 'model' else ''
+                choices = summary_fulfillment(previous)
+                if len(choices) == 1 and response.get('order_fulfillment') == 'unknown':
+                    response['order_fulfillment'] = next(iter(choices))
                 summary_order = confirmed_summary_order(history, products, link.get('payment_methods') or [], caller_phone if isavra else '', response.get('order_fulfillment'))
                 order = summary_order or order
             if can_order and isinstance(order, dict) and order.get('confirmed') is True:
@@ -1815,6 +1820,8 @@ def create_bridge_app():
                 valid = bool(name) and bool(phone) and confirmed_phone and order.get('confirmed') is True and isinstance(items, list) and bool(items) and all(isinstance(item, dict) and item.get('name') and (str(item['name']).casefold() in previous.casefold() or summary_order is not None and item in summary_order['items']) and isinstance(item.get('quantity', 1), int) and not isinstance(item.get('quantity', 1), bool) and 1 <= item.get('quantity', 1) <= 999 for item in items)
                 configured = next((item for item in methods if isinstance(item, dict) and str(item.get('name', '')).casefold() == str(payment_method).casefold()), None)
                 delivery_method = str(order.get('delivery_method', '')).casefold().strip()
+                if not delivery_method and len(summary_fulfillment(previous)) == 1:
+                    delivery_method = next(iter(summary_fulfillment(previous)))
                 delivery_address = str(order.get('delivery_address') or '').strip()
                 summary_choices = summary_fulfillment(previous)
                 fulfillment_unclear = len(summary_choices) > 1 or bool(summary_choices and delivery_method not in summary_choices)
@@ -2091,6 +2098,8 @@ def create_bridge_app():
                         localize_reply = True
             if reply and localize_reply:
                 reply = await localize_chat_reply(request.app.state.chat_client, reply, history, text, reply_language)
+            if isavra and not history and reply and 'isavra' not in reply.casefold():
+                reply = f'Isavra: {reply}'
             elapsed_ms = (time.perf_counter() - started) * 1000
             if elapsed_ms > 10000:
                 logger.warning('Slow WhatsApp reply: total %.0f ms, setup %.0f ms, lock wait %.0f ms, model %.0f ms, remaining %.0f ms', elapsed_ms, references_ms, lock_wait_ms, model_ms, elapsed_ms - references_ms - lock_wait_ms - model_ms)
