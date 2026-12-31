@@ -52,6 +52,7 @@ from app.config import (
     ICE_SERVERS,
 )
 from app.prompts import (
+    CUSTOMER_SERVICE_TONE,
     ISAVRA_DELIVERY_POLICY,
     ISAVRA_ORDER_COLLECTION,
     ISAVRA_RESPONSE_STYLE,
@@ -485,7 +486,7 @@ async def localize_chat_reply(client, reply, history, text, language=None):
     try:
         result = await client.aio.models.generate_content(
             model=os.environ.get('CHAT_MODEL', 'gemini-3.8-flash'),
-            contents=['Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + ('\nUse this language and script for the entire reply: ' + language if language else '') + '\nReply:\n' + reply],
+            contents=[CUSTOMER_SERVICE_TONE + ' Rewrite this customer reply in the language and script of the most recent substantive customer messages. Follow an explicit language change immediately; older messages must not override it. A short confirmation or product name alone does not change language. Support romanized Sinhala and Tamil. Preserve line breaks, list formatting, WhatsApp emphasis, facts, names, numbers and meaning exactly. Do not add promises or technical details. Return only the rewritten reply.\nCustomer messages, oldest first:\n' + context + ('\nUse this language and script for the entire reply: ' + language if language else '') + '\nReply:\n' + reply],
             config=genai.types.GenerateContentConfig(max_output_tokens=1024, thinking_config=genai.types.ThinkingConfig(thinking_level='low')),
         )
         translated = str(result.text or '').strip()
