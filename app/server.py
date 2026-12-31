@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from functools import lru_cache
 from io import BytesIO
+from urllib.parse import urlparse
 
 import aiohttp
 import cv2
@@ -44,7 +45,12 @@ from pipecat.transports.whatsapp.client import WhatsAppClient
 load_dotenv()
 
 from app.agent import prewarm, run_agent
-from app.config import CASE_CALL_SECONDS, DEFAULT_MAX_CALLS, ICE_SERVERS
+from app.config import (
+    CASE_CALL_SECONDS,
+    DEFAULT_MAX_CALLS,
+    GRAPH_API_VERSION,
+    ICE_SERVERS,
+)
 from app.prompts import (
     ISAVRA_DELIVERY_POLICY,
     ISAVRA_ORDER_COLLECTION,
@@ -70,6 +76,29 @@ cv2.setNumThreads(1)
 chat_locks = {}
 PHOTO_MATCH_MIN_SCORE = 0.86
 PHOTO_MATCH_MIN_MARGIN = 0.04
+
+
+async def media_bytes(media_id):
+    if not re.fullmatch(r'\d+', media_id):
+        raise ValueError('Invalid media ID')
+    token = os.environ.get('WHATSAPP_ACCESS_TOKEN') or os.environ['WHATSAPP_TOKEN']
+    headers = {'Authorization': 'Bearer ' + token}
+    async with httpx.AsyncClient(timeout=15) as client:
+        info = await client.get(f'https://graph.facebook.com/{GRAPH_API_VERSION}/{media_id}', headers=headers)
+        info.raise_for_status()
+        url = info.json()['url']
+        parsed = urlparse(url)
+        if parsed.scheme != 'https' or parsed.hostname not in ('lookaside.fbsbx.com', 'graph.facebook.com'):
+            raise ValueError('Invalid media URL')
+        async with client.stream('GET', url, headers=headers) as response:
+            response.raise_for_status()
+            chunks = bytearray()
+            async for chunk in response.aiter_bytes():
+                chunks.extend(chunk)
+                if len(chunks) > 5_000_000:
+                    raise ValueError('Media too large')
+            return bytes(chunks)
+
 
 
 def rank_photo_matches(scores):
@@ -1109,6 +1138,20 @@ def create_app():
                 for message in value.get("messages", []):
                     text = ((message.get("text") or {}).get("body") or "").strip()
                     phone = message.get("from", "")
+                    if message.get("type") == "image" and phone and message.get("id"):
+                        image = message.get("image") or {}
+                        await DatabaseTools().record_message(os.environ["VOICE_CUSTOMER_ID"], os.environ["VOICE_AGENT_ID"], None, phone, image.get("caption") or "[Photo attached]", "received", message["id"], source="cloud_api", direction="inbound")
+                        try:
+                            data = await media_bytes(str(image.get("id", "")))
+                            with Image.open(BytesIO(data)) as photo:
+                                mime = Image.MIME.get(photo.format)
+                            if mime in ("image/jpeg", "image/png", "image/webp", "image/gif"):
+                                def save_image(data=data, mime=mime, message_id=message["id"]):
+                                    with connection() as db:
+                                        db.execute("update portal_messages set image_data=%s,image_type=%s where customer_id=%s and provider_message_id=%s and source='cloud_api'", (data, mime, os.environ["VOICE_CUSTOMER_ID"], message_id))
+                                await asyncio.to_thread(save_image)
+                        except (httpx.HTTPError, ValueError, KeyError, OSError):
+                            logger.warning("Could not save cloud photo")
                     if message.get("type") == "text" and text and phone:
                         await DatabaseTools().record_message(
                             os.environ["VOICE_CUSTOMER_ID"],

@@ -17,8 +17,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from pipecat.transports.whatsapp.client import WhatsAppClient
 from psycopg.types.json import Jsonb
 
-from app.config import GRAPH_API_VERSION
-from app.server import Calls, create_bridge_app, prewarm
+from app.server import Calls, create_bridge_app, media_bytes, prewarm
 from app.tools import (
     CallContext,
     DatabaseTools,
@@ -267,26 +266,6 @@ async def verify(request: Request):
     return Response(request.query_params.get('hub.challenge', ''), media_type='text/plain')
 
 
-async def media_bytes(media_id):
-    if not re.fullmatch(r'\d+', media_id):
-        raise ValueError('Invalid media ID')
-    token = os.environ.get('WHATSAPP_ACCESS_TOKEN') or os.environ['WHATSAPP_TOKEN']
-    headers = {'Authorization': 'Bearer ' + token}
-    async with httpx.AsyncClient(timeout=15) as client:
-        info = await client.get(f'https://graph.facebook.com/{GRAPH_API_VERSION}/{media_id}', headers=headers)
-        info.raise_for_status()
-        url = info.json()['url']
-        parsed = urlparse(url)
-        if parsed.scheme != 'https' or parsed.hostname not in ('lookaside.fbsbx.com', 'graph.facebook.com'):
-            raise ValueError('Invalid media URL')
-        async with client.stream('GET', url, headers=headers) as response:
-            response.raise_for_status()
-            chunks = bytearray()
-            async for chunk in response.aiter_bytes():
-                chunks.extend(chunk)
-                if len(chunks) > 5_000_000:
-                    raise ValueError('Media too large')
-            return bytes(chunks)
 
 
 def queue_message(phone, message_id, text, media_id, provider_time):
@@ -347,6 +326,13 @@ async def process_message(app, event):
         lock = app.state.locks.setdefault(phone, asyncio.Lock())
         async with lock:
             image = await media_bytes(payload['media_id']) if payload['media_id'] else b''
+            if image:
+                mime = 'image/jpeg' if image.startswith(b'\xff\xd8\xff') else 'image/png' if image.startswith(b'\x89PNG\r\n\x1a\n') else 'image/webp' if image[:4] == b'RIFF' and image[8:12] == b'WEBP' else ''
+                if mime:
+                    def save_image():
+                        with connection() as db:
+                            db.execute('update portal_messages set image_data=%s,image_type=%s where connection_id=%s and provider_message_id=%s', (image, mime, link['id'], message_id))
+                    await asyncio.to_thread(save_image)
             manual_cancel_only = await asyncio.to_thread(test_chat_state, link['id'], phone)
             if manual_cancel_only and image:
                 await asyncio.to_thread(finish_message, message_id, 'completed')

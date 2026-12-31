@@ -921,6 +921,18 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 		log.Printf("incoming message could not be saved for connection %s: %v", id, err)
 		return
 	}
+	var imageData []byte
+	if image != nil && image.GetFileLength() <= 5_000_000 {
+		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
+			mime := strings.Split(image.GetMimetype(), ";")[0]
+			if mime == "image/jpeg" || mime == "image/png" || mime == "image/webp" || mime == "image/gif" {
+				imageData = data
+				if _, err := m.db.Exec(ctx, `update portal_messages set image_data=$3,image_type=$4 where connection_id=$1 and provider_message_id=$2`, id, messageID, data, mime); err != nil {
+					log.Printf("photo could not be saved for connection %s: %v", id, err)
+				}
+			}
+		}
+	}
 	if inserted.RowsAffected() == 0 || event.Info.IsFromMe {
 		return
 	}
@@ -944,10 +956,8 @@ func (m *manager) replyToMessage(ctx context.Context, id string, client *whatsme
 	started := time.Now()
 	manual := m.manualChat(ctx, id, client, event.Info.Chat)
 	payloadData := map[string]string{"connection": id, "peer": contact, "recipient": event.Info.Chat.ToNonAD().String(), "message_id": messageID, "text": text, "image_attached": strconv.FormatBool(image != nil), "audio_attached": strconv.FormatBool(audio != nil), "sender_phone": phone}
-	if !manual && image != nil && image.GetFileLength() <= 5_000_000 {
-		if data, err := client.Download(ctx, image); err == nil && len(data) <= 5_000_000 {
-			payloadData["image"] = base64.StdEncoding.EncodeToString(data)
-		}
+	if !manual && len(imageData) > 0 {
+		payloadData["image"] = base64.StdEncoding.EncodeToString(imageData)
 	}
 	if !manual && audio != nil && audio.GetFileLength() <= 10_000_000 {
 		if data, err := client.Download(ctx, audio); err == nil && len(data) <= 10_000_000 {
