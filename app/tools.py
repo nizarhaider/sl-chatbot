@@ -1721,6 +1721,17 @@ class DatabaseTools:
                     arguments = {**arguments, "notes": (str(arguments.get("notes") or "") + "\nAddress requires human follow-up.").strip()}
                 payment_method = str(arguments.get("payment_method", "")).strip()
                 selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and str(item.get("name", "")).casefold() == payment_method.casefold()), None)
+                def payment_group(value):
+                    key = re.sub(r"[\s.-]+", "", str(value).casefold())
+                    if key in {"cod", "cashondelivery"}:
+                        return "cod"
+                    if key in {"banktransfer", "bankdeposit", "banktransfers", "directbanktransfer"}:
+                        return "bank"
+                    return ""
+
+                group = payment_group(payment_method)
+                if not selected_method and group:
+                    selected_method = next((item for item in config["payment_methods"] if isinstance(item, dict) and payment_group(item.get("name", "")) == group), None)
                 raw_items = arguments.get("items")
                 if not isinstance(raw_items, list) or not raw_items:
                     return {"ok": False, "code": "product_missing", "error": "No product was specified. Ask which catalogue item the caller wants."}
@@ -1736,7 +1747,7 @@ class DatabaseTools:
                     return {"ok": False, "code": "payment_unavailable", "error": "That payment method is not configured. Tell the caller it is unavailable and offer only configured methods. Payment can be confirmed later if they prefer."}
                 if not selected_method:
                     return {"ok": False, "code": "payment_missing", "error": "A configured payment method must be selected before placing the order. Ask which listed method they prefer."}
-                if selected_method and "bank transfer" in selected_method["name"].casefold() and not selected_method.get("details", "").strip():
+                if (payment_group(selected_method["name"]) == "bank" or "bank transfer" in selected_method["name"].casefold()) and not selected_method.get("details", "").strip():
                     return {"ok": False, "code": "payment_details_missing", "error": "Bank transfer is selected but its payment instructions are not configured. Explain this and ask whether they prefer another configured method or to confirm payment later."}
                 products = db.execute(
                     """select name,stock,website_in_stock from portal_products

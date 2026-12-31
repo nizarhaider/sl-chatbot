@@ -10,6 +10,7 @@ import httpx
 import phonenumbers
 from google import genai
 from google.genai import errors as genai_errors
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
@@ -298,6 +299,14 @@ async def prewarm():
 
 def build_pipeline(transport, config, context, state=call_state):
     enabled = [tool for tool in VOICE_TOOLS if tool.name in config.get("enabled_tools", [])]
+    methods = [item["name"] for item in (config.get("payment_methods") or []) if isinstance(item, dict) and item.get("name")]
+    enabled = [
+        FunctionSchema(tool.name, tool.description, {
+            **tool.properties,
+            "payment_method": {"type": "string", "description": "Use the exact configured payment method selected by the customer.", **({"enum": methods} if methods else {})},
+        }, tool.required, tool.handler) if tool.name == "create_order" else tool
+        for tool in enabled
+    ]
     serendib_agent = config.get("company_name", "").strip().casefold() == "serendibai.lk"
     direct = (os.environ.get("SERENDIB_INBOUND") == "1" or serendib_agent) and not context.outbound
     voice = os.environ.get("SERENDIBAI_REPLICATED_VOICE") if direct and serendib_agent else None
