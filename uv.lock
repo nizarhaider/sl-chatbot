@@ -2786,6 +2786,7 @@ dependencies = [
     { name = "aiohttp" },
     { name = "aiortc" },
     { name = "boto3" },
+    { name = "certifi" },
     { name = "fastapi", version = "0.129.0", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine != 'x86_64' or sys_platform != 'linux'" },
     { name = "fastapi", version = "0.136.3", source = { registry = "https://pypi.org/simple" }, marker = "platform_machine == 'x86_64' and sys_platform == 'linux'" },
     { name = "google-genai", version = "2.21.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version == '3.13.*' and sys_platform == 'linux'" },
@@ -2801,6 +2802,7 @@ dependencies = [
     { name = "psycopg", extra = ["binary", "pool"] },
     { name = "python-dotenv" },
     { name = "ruff" },
+    { name = "urllib3" },
     { name = "uvicorn" },
 ]
 
@@ -2809,6 +2811,7 @@ requires-dist = [
     { name = "aiohttp", specifier = ">=3.11" },
     { name = "aiortc", specifier = ">=1.9.0" },
     { name = "boto3", specifier = ">=1.42.0" },
+    { name = "certifi", specifier = ">=2024" },
     { name = "fastapi", specifier = ">=0.129.0" },
     { name = "google-genai", specifier = ">=1.69.0" },
     { name = "httpx", specifier = ">=0.27.0" },
@@ -2821,6 +2824,7 @@ requires-dist = [
     { name = "psycopg", extras = ["binary", "pool"], specifier = ">=3.2" },
     { name = "python-dotenv", specifier = ">=1.2.1" },
     { name = "ruff", specifier = ">=0.17.2" },
+    { name = "urllib3", specifier = ">=2" },
     { name = "uvicorn", specifier = ">=0.41.0" },
 ]
 

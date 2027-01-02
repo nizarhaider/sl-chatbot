@@ -17,9 +17,11 @@ from threading import Lock
 from urllib.parse import urlencode, urljoin, urlsplit
 
 import aiohttp
+import certifi
 import httpx
 import phonenumbers
 import psycopg
+import urllib3.util.ssl_
 from google import genai
 from PIL import Image, ImageOps
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -366,8 +368,12 @@ class PublicResolver(aiohttp.abc.AbstractResolver):
         pass
 
 
-async def public_get(url, limit=2000000):
-    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=PublicResolver()), timeout=aiohttp.ClientTimeout(total=12), trust_env=False) as client:
+async def public_get(url, limit=2000000, _compatible_tls=False):
+    tls = None
+    if _compatible_tls:
+        tls = urllib3.util.ssl_.create_urllib3_context()
+        tls.load_verify_locations(certifi.where())
+    async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(resolver=PublicResolver(), ssl=tls), timeout=aiohttp.ClientTimeout(total=12), trust_env=False) as client:
         for _ in range(4):
             parsed = urlsplit(url)
             if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password or parsed.port not in (None, 80, 443):
@@ -381,6 +387,8 @@ async def public_get(url, limit=2000000):
             for attempt in range(3):
                 try:
                     async with client.get(url, allow_redirects=False) as response:
+                        if response.status == 403 and not _compatible_tls:
+                            return await public_get(url, limit, _compatible_tls=True)
                         if response.status in (301, 302, 303, 307, 308) and response.headers.get("Location"):
                             url = urljoin(url, response.headers["Location"])
                             break
