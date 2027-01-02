@@ -1543,13 +1543,13 @@ def create_bridge_app():
                 localized = await localize_chat_reply(request.app.state.chat_client, reply, history, text)
                 return {'reply': localized if image_assessment['matches'][0] in localized else reply, 'transcription': transcription}
         price_request = bool(re.search(r'\b(price|cost|how much|sale|regular price|keeyada|ganan)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
-        product_request = has_image or stock_request or bool(re.search(r'\b(product|item|dress|clothes|clothing|wear|outfit|shirt|blouse|skirt|trouser|pants|jeans|jacket|coat|blazer|saree|fabric|price|cost|how much|sale|regular price|colour|color|order)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
+        product_request = has_image or stock_request or (not isavra and bool(references['products'])) or bool(re.search(r'\b(product|item|dress|clothes|clothing|wear|outfit|shirt|blouse|skirt|trouser|pants|jeans|jacket|coat|blazer|saree|fabric|price|cost|how much|sale|regular price|colour|color|order)\b', text + ' ' + recent_customer_context, re.IGNORECASE))
         live_stock_names = set()
         if product_request and not has_image:
             stock_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
             customer_query = '\n'.join([text[:500], *(item['text'] for item in history[-8:] if item['role'] == 'user')])
             stock_query = '\n'.join((*image_assessment['matches'], image_assessment['description'], image_assessment['keywords'], customer_query))
-            stock_result = await tools.execute('search_products', {'query': stock_query[:1000], 'check_stock': stock_request}, stock_context)
+            stock_result = await tools.execute('search_products', {'query': stock_query[:1000], 'check_stock': stock_request or not isavra}, stock_context)
             if stock_result.get('ok') and stock_result.get('results'):
                 live_products = stock_result['results']
                 live_stock_names = {product['name'] for product in live_products if product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None)}
