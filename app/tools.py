@@ -234,6 +234,10 @@ class CallContext:
     cloud: bool = False
 
 
+def tool_enabled(name, agent_tools, portal_tools):
+    return name in (agent_tools or []) and name in (portal_tools or [])
+
+
 def matching_cancel_orders(rows, reference):
     if not reference:
         return rows
@@ -1242,8 +1246,8 @@ class DatabaseTools:
             config["payment_methods"] = [{"name": "Cash on delivery", "details": ""}]
         config["enabled_tools"] = [*STANDARD_TOOLS]
         if os.environ.get("SERENDIB_INBOUND") != "1":
-            config["enabled_tools"].extend(tool for tool in row["tools"] if tool in row["portal_tools"])
-            if "create_order" in row["tools"] and "create_order" in row["portal_tools"]:
+            config["enabled_tools"].extend(tool for tool in row["tools"] if tool_enabled(tool, row["tools"], row["portal_tools"]))
+            if tool_enabled("create_order", row["tools"], row["portal_tools"]):
                 config["enabled_tools"].append("cancel_order")
             config.update(version=row["version"], outbound=bool(context and context.outbound))
         return config

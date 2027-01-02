@@ -68,6 +68,7 @@ from app.tools import (
     close_pool,
     connection,
     image_embedding,
+    tool_enabled,
     valid_order_phone,
     whatsapp_api,
 )
@@ -1617,7 +1618,7 @@ def create_bridge_app():
             instructions.append("For a customer asking about a colour in a photo, answer the colour question in text before any photo is sent. Check current variant_stock: if the requested colour is unavailable but another colour is confirmed in stock, say the requested colour is unavailable and name the available colour. If colour stock is not listed, say you cannot confirm another colour; do not infer stock from the product name or photo. Never send a product photo as the only response to a question. Keep the reply warm and concise.")
             if has_image:
                 instructions.append('For this photo enquiry, skip the order prompt. Give a brief availability answer and send the exact item photo, or at most three similar in-stock options if the exact item is unavailable.')
-        can_order = 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or [])
+        can_order = tool_enabled('create_order', link.get('tools'), link.get('portal_tools'))
         if can_order:
             instructions.append(ORDER_CONFIRMATION)
             instructions[1] = instructions[1].replace('Do not claim to have made bookings, orders, tickets, or other changes.', 'Do not claim to have made bookings, orders, tickets, or other changes before they succeed.')
@@ -1636,7 +1637,7 @@ def create_bridge_app():
             instructions.append('Recently shared product photo context: ' + json.dumps(photo_anchors, ensure_ascii=False) + '. Resolve follow-up photo requests to the exact referenced product. If several different products were shared and the customer does not identify one, ask which one.')
         instructions.append('When a customer asks for a business fact that is absent from supplied reference data, cannot be verified, or is contradictory, do not guess. If create_ticket is enabled, set ticket.create true and create a concise ticket containing the specific unanswered question and context; otherwise leave it false. Also create a ticket when the customer requests a business action or change that the available tools cannot execute or verify. Do not imply the action can be completed or claim it was done. Record the request and available context so the team can take over; ask for an essential missing identifier only when it is needed to route the request. Do not create tickets for ordinary questions that reference data can answer, or when a follow-up question can resolve missing customer details. Say the team will follow up only after ticket creation and notification succeed. Never claim the ticket was submitted when the action fails. Generate ticket fields in the customer’s language where appropriate. ' + 'Interpret the latest customer message using recent conversation context, but treat completed earlier requests as completed. Choose one media_request value: none, product_photos, size_chart, or both. Select both only when the latest customer message clearly requests both kinds of media. Do not infer a new media request from an earlier customer turn or from the assistant’s prior media caption. A request for product details or photos does not accept a size-chart offer. Resolve references to the product being discussed; if unclear, leave product_photo empty and ask briefly. Set product_photo only for an explicit current request for product photos. Set product_photo_all_views only when multiple views are currently requested. Set product_photo_view to front or back only when that specific garment view is requested; otherwise use any. Set product_photo_count to the requested number when stated; if not stated, use four for requests for more views or similar products, and one for a generic photo request. Values above four are capped at four. Keep similar-product requests separate from same-product gallery requests. A request for more photos or views of an already shared garment means more images of that same product ID; exclude previously sent image URLs. If multiple products were recently shared and the customer does not identify one, ask which product. Do not substitute a different view when the requested one cannot be verified in the available photos. Never claim media was sent before it succeeds.')
         available_tools = sorted(set(link.get('tools') or []) | set(link.get('portal_tools') or []))
-        if 'create_order' in (link.get('tools') or []) and 'create_order' in (link.get('portal_tools') or []):
+        if can_order:
             available_tools.append('cancel_order')
         if manual_cancel_only:
             available_tools = ['cancel_order'] if 'cancel_order' in available_tools else []
@@ -1705,7 +1706,7 @@ def create_bridge_app():
                 if ticket_data.get('create'):
                     ticket_data['subject'] = ticket_data.get('subject') or 'Unverified business information'
                     ticket_data['description'] = ticket_data.get('description') or text[:2000]
-                can_create_ticket = 'create_ticket' in (link.get('tools') or []) and 'create_ticket' in (link.get('portal_tools') or [])
+                can_create_ticket = tool_enabled('create_ticket', link.get('tools'), link.get('portal_tools'))
                 if ticket_data.get('create') and can_create_ticket and not has_image:
                     ticket_context = CallContext(call_id='message:' + connection_id + ':' + message_id, caller_phone=caller_phone, agent_id=link['agent_id'], customer_id=link['customer_id'], connection_id=connection_id, peer_jid=recipient)
                     ticket_result = await tools.create_text_ticket({'customer_name': 'WhatsApp customer', 'subject': ticket_data.get('subject', ''), 'description': ticket_data.get('description', '')}, ticket_context)
