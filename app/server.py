@@ -1512,7 +1512,7 @@ def create_bridge_app():
             photo_records = await tools.photo_products(link['customer_id'], product_ids) if product_ids else []
             photo_records = photo_records if isinstance(photo_records, list) else []
             if photo_records:
-                await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in photo_records if p.get('website_id')))
+                await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p, use_cache=not isavra) for p in photo_records if p.get('website_id')))
                 for product in photo_records:
                     product['stock_fresh'] = bool(product.get('website_id') and (product.get('website_in_stock') is not None or product.get('variant_stock') is not None))
             image_assessment['photo_products'] = photo_records
@@ -1586,7 +1586,7 @@ def create_bridge_app():
                 product['stock'] = product['website_in_stock'] = None
                 product['variant_stock'] = None
         selected = [p for p in selected if p.get('website_id') and (has_image or stock_request or price_request or not p.get('stock_fresh'))]
-        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
+        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), p, use_cache=not isavra) for p in selected if p.get('website_id') and p['name'] not in live_stock_names))
         if not isavra and not has_image and not products_mentioned(text, products):
             products = [p for p in products if (p.get('website_in_stock') is True or (p.get('stock') is not None and p['stock'] > 0)) and (not p.get('variant_stock') or any(v.get('in_stock') is True for v in p['variant_stock']))]
             references['products'] = products
@@ -1785,7 +1785,7 @@ def create_bridge_app():
                         related = related if isinstance(related, list) else []
                         related_ids = [item.get('id') for item in related if item.get('id') and float(item.get('score') or 0) >= 0.80]
                         alternatives = await tools.photo_products(link['customer_id'], related_ids)
-                        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), item) for item in alternatives if item.get('website_id')))
+                        await asyncio.gather(*(tools.live_product_stock(link.get('website_url'), item, use_cache=not isavra) for item in alternatives if item.get('website_id')))
                         matched = {str(item.get('id')): item for item in alternatives}
                         for item in related:
                             product = matched.get(str(item.get('id')))
@@ -1972,7 +1972,7 @@ def create_bridge_app():
                 candidates = [product for product in products if product.get('name') in candidate_names]
                 candidates = candidates or selected
                 if len(candidates) == 1 and candidates[0].get('website_id') and not candidates[0].get('stock_fresh'):
-                    await tools.live_product_stock(link.get('website_url'), candidates[0])
+                    await tools.live_product_stock(link.get('website_url'), candidates[0], use_cache=not isavra)
                     candidates[0]['stock_fresh'] = candidates[0].get('website_in_stock') is not None or candidates[0].get('variant_stock') is not None
                 elif len(candidates) == 1 and not candidates[0].get('stock_fresh'):
                     candidates[0]['website_in_stock'] = None

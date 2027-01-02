@@ -1,4 +1,5 @@
 import asyncio
+import copy
 import hashlib
 import html
 import ipaddress
@@ -8,6 +9,7 @@ import math
 import os
 import re
 import socket
+import time
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -41,6 +43,8 @@ logger = logging.getLogger(__name__)
 STANDARD_TOOLS = ("search_knowledge", "search_products", "send_whatsapp_message", "send_product_image", "send_knowledge_image", "read_whatsapp_chat", "end_call")
 _pool = None
 _pool_lock = Lock()
+_stock_cache = {}
+_stock_semaphore = asyncio.Semaphore(3)
 
 
 def search_terms(query):
@@ -1110,7 +1114,27 @@ class DatabaseTools:
 
         return await asyncio.to_thread(load)
 
-    async def live_product_stock(self, website, product):
+    async def live_product_stock(self, website, product, use_cache=False):
+        if not use_cache:
+            await self._live_product_stock(website, product)
+            return
+        key = (website, str(product.get('website_id') or ''))
+        async with _stock_semaphore:
+            cached = _stock_cache.get(key)
+            if cached and time.monotonic() - cached[0] < 20:
+                product.update(copy.deepcopy(cached[1]))
+                return
+            success = await self._live_product_stock(website, product)
+            if success:
+                fields = ('website_in_stock', 'stock', 'variant_stock', 'variant_price_summary', 'price', 'regular_price')
+                if len(_stock_cache) >= 512:
+                    _stock_cache.pop(next(iter(_stock_cache)))
+                _stock_cache[key] = (time.monotonic(), copy.deepcopy({name: product[name] for name in fields if name in product}))
+            else:
+                product.update(website_in_stock=None, stock=None, variant_stock=None)
+                product.pop('variant_price_summary', None)
+
+    async def _live_product_stock(self, website, product):
         product["website_in_stock"] = None
         product["stock"] = None
         product["variant_stock"] = None
@@ -1143,7 +1167,7 @@ class DatabaseTools:
             if current.get("type") == "variable":
                 variants = current.get("variations")
                 if not isinstance(variants, list) or not variants or len(variants) > 50:
-                    return
+                    return False
                 body, kind, final = await public_get(urljoin(website, "/wp-json/wc/store/v1/products") + "?" + urlencode({"parent": product["website_id"], "type": "variation", "per_page": 100}))
                 if (urlsplit(final).hostname or "").lower().removeprefix("www.") != domain or "json" not in kind.lower():
                     raise ValueError("Invalid variant response")
@@ -1162,6 +1186,7 @@ class DatabaseTools:
                         "regular_price": int(raw_regular) / 10**variant_precision if raw_regular not in (None, "") else None,
                     })
                 product["variant_price_summary"] = variant_price_summary(product["variant_stock"], prices.get("currency_code") or product.get("currency", ""))
+            return product.get('website_in_stock') is not None
         except (TimeoutError, aiohttp.ClientError, OSError, ValueError, TypeError, KeyError):
             logger.warning("Live product stock lookup failed")
 
@@ -1319,12 +1344,12 @@ class DatabaseTools:
                 )
                 rows = result.get("results", [])
                 if arguments.get("check_stock", True):
-                    await asyncio.gather(*(self.live_product_stock(website, row) for row in rows if row.get("website_id")))
+                    await asyncio.gather(*(self.live_product_stock(website, row, use_cache=not config.get('company_name', '').casefold().startswith('isavra')) for row in rows if row.get("website_id")))
                 if not rows and website:
                     result["website"] = await self.website_search(website, str(arguments.get("query", "")))
                     fallback_products = result["website"].get("products", []) if isinstance(result["website"], dict) else []
                     if arguments.get("check_stock", True):
-                        await asyncio.gather(*(self.live_product_stock(website, product) for product in fallback_products if product.get("website_id")))
+                        await asyncio.gather(*(self.live_product_stock(website, product, use_cache=not config.get('company_name', '').casefold().startswith('isavra')) for product in fallback_products if product.get("website_id")))
             else:
                 result = await asyncio.to_thread(self._execute, name, arguments, context, config)
             if name == "create_order" and os.environ.get("CLOUD_TEST_MODE") == "1" and result.get("order", {}).get("created"):
